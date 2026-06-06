@@ -98,15 +98,45 @@ def load_marker_csv(csv_path: str) -> list[str]:
       - Modern format: CSV with a 'marker_name' column.
       - Legacy format: single column, no header.
     Duplicate names are made unique by appending _1, _2, …
+
+    Blank, missing, or whitespace-only marker names are rejected with a clear
+    error rather than silently dropped or coerced — an empty name usually means
+    a misaligned or corrupt CSV, and letting it through produces mislabeled
+    output columns and channel-count mismatches that are hard to trace back.
+    Trailing blank lines (e.g. a newline at EOF) are tolerated.
     """
     path = pathlib.Path(csv_path)
-    df = pd.read_csv(path)
+    # skip_blank_lines=False so interior blank rows survive as NaN and can be
+    # reported, instead of being dropped (which only surfaces later as a
+    # confusing channel-count mismatch).
+    df = pd.read_csv(path, skip_blank_lines=False)
     if "marker_name" not in df.columns:
         log.warning(
             "'marker_name' column not found in %s; assuming legacy single-column format.",
             path.name,
         )
-        df = pd.read_csv(path, header=None, usecols=[0], names=["marker_name"])
+        df = pd.read_csv(
+            path, header=None, usecols=[0], names=["marker_name"], skip_blank_lines=False
+        )
+
+    names = df["marker_name"]
+    is_blank = names.isna() | (names.astype(str).str.strip() == "")
+
+    # Drop trailing blank rows (harmless: blank line / extra newline at EOF).
+    non_blank = ~is_blank
+    if not non_blank.any():
+        raise ValueError(f"No marker names found in {path.name}.")
+    last_valid = df.index[non_blank].max()
+    df = df.loc[:last_valid]
+    is_blank = is_blank.loc[:last_valid]
+
+    # Any remaining blank is an interior gap — fail early with the row numbers.
+    if is_blank.any():
+        bad = [int(i) + 1 for i in df.index[is_blank]]  # 1-based channel number
+        raise ValueError(
+            f"Blank/empty marker name(s) in {path.name} at channel "
+            f"{', '.join(map(str, bad))}. Every channel must have a non-empty name."
+        )
 
     dupes = df.duplicated(subset="marker_name", keep=False)
     if dupes.any():
