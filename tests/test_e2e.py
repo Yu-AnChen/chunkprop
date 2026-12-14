@@ -272,6 +272,35 @@ def test_large_label_ids(tmp_path, dtype, offset):
     np.testing.assert_allclose(df["CH0"], (df.index - offset) * 100)
 
 
+def test_oversized_cell_consistent_across_passes(tmp_path):
+    """
+    A cell longer than any chunk window is truncated, and several chunks hold
+    equal-area pieces. Morphology and intensity must pick the same piece.
+    """
+    mask_path, img_path, markers, _, _ = make_synthetic_data(tmp_path, n_channels=1)
+    mask = np.zeros((512, 512), dtype=np.int32)
+    mask[100:105, :] = 1  # 512 px long; chunk windows are at most 160 px
+    tifffile.imwrite(mask_path, mask, tile=(64, 64))
+    tifffile.imwrite(img_path, np.ones((1, 512, 512), np.uint16), tile=(64, 64))
+    pd.DataFrame({"marker_name": ["CH0"]}).to_csv(markers, index=False)
+
+    out = tmp_path / "output"
+    with pytest.warns(UserWarning, match="Capping overlap"):
+        chunkprop.ExtractSingleCells(
+            masks=[mask_path],
+            image=img_path,
+            channel_names=markers,
+            output=str(out),
+            n_jobs=4,
+            chunk_size=64,
+            intensity_props=["centroid_weighted"],
+        )
+    row = pd.read_csv(next(out.glob("*.csv"))).iloc[0]
+
+    # Uniform intensity: weighted centroid == centroid of the same piece.
+    assert row["X_centroid"] == pytest.approx(row["CH0_centroid_weighted-1"])
+
+
 def test_parquet_output(tmp_path):
     mask_path, img_path, markers, _, n_cells = make_synthetic_data(tmp_path)
     out = tmp_path / "output"

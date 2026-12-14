@@ -25,7 +25,7 @@ did not move the needle on peak RSS because the worker process memory footprint
 """
 
 import sys
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import nullcontext
 
 import h5py
@@ -172,10 +172,12 @@ def morphology_pass(
     # Dict accumulator: label -> property dict (largest area seen wins)
     acc: dict[int, dict] = {}
 
+    # Consume in submission order, not completion order: when no chunk holds a
+    # whole cell (cell larger than the overlap cap), equal-area pieces tie, and
+    # a fixed order makes both passes pick the same piece on every run.
     with logging_redirect_tqdm():
         for future in tqdm.tqdm(
-            as_completed(futures),
-            total=len(futures),
+            futures,
             desc="morphology",
             disable=not sys.stderr.isatty(),
         ):
@@ -301,9 +303,9 @@ def intensity_pass(
 
     with exec_ctx:
         with logging_redirect_tqdm():
+            # Submission order — see morphology_pass.
             for future in tqdm.tqdm(
-                as_completed(futures),
-                total=len(futures),
+                futures,
                 desc=f"  {channel_name}",
                 leave=False,
                 disable=not sys.stderr.isatty(),
