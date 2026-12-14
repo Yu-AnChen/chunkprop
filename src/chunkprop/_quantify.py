@@ -24,6 +24,7 @@ did not move the needle on peak RSS because the worker process memory footprint
 (chunk data + skimage internals) is the actual bottleneck, not the property cache.
 """
 
+import functools
 import sys
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import nullcontext
@@ -79,6 +80,16 @@ def _morph_worker(
     return _to_global(result, rrs, ccs)
 
 
+@functools.lru_cache(maxsize=None)
+def _open_image(img_path: str) -> zarr.Array:
+    """
+    Open the level-0 image once per worker process and reuse it for every
+    chunk and channel. Opening re-parses the TIFF/OME-XML headers: ~40-125 ms
+    for a 40-channel pyramid on a network share, times chunks x channels.
+    """
+    return zarr.open(tifffile.imread(img_path, aszarr=True, level=0), mode="r")
+
+
 def _intensity_worker_tiled(
     mask_zarr_dir: str,
     img_path: str,
@@ -92,7 +103,7 @@ def _intensity_worker_tiled(
     channel_axis: int | None,
 ) -> dict:
     mask_z = zarr.open_array(mask_zarr_dir, mode="r")
-    img_z = zarr.open(tifffile.imread(img_path, aszarr=True, level=0), mode="r")
+    img_z = _open_image(img_path)
 
     chunk_mask = np.asarray(mask_z[rrs:rre, ccs:cce])
     if channel_axis is None:
