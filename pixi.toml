@@ -17,6 +17,7 @@ zarr = ">=3.0"
 tqdm = ">=4.66"
 h5py = ">=3.11"
 imagecodecs = ">=2025.6"
+pyarrow = ">=15"
 pip = ">=24.0"
 chunkprop = { path = ".", editable = true }
 

@@ -244,6 +244,22 @@ def test_extra_intensity_props(tmp_path):
         np.testing.assert_allclose(df[f"CH{ch}_gini_index"], 0, atol=1e-4)
 
 
+def test_parquet_output(tmp_path):
+    mask_path, img_path, markers, _, n_cells = make_synthetic_data(tmp_path)
+    out = tmp_path / "output"
+    chunkprop.ExtractSingleCells(
+        masks=[mask_path],
+        image=img_path,
+        channel_names=markers,
+        output=str(out),
+        n_jobs=2,
+        output_format="parquet",
+    )
+    df = pd.read_parquet(next(out.glob("*.parquet")))
+    assert len(df) == n_cells
+    assert df.columns[0] == "CellID"
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [

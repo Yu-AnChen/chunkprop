@@ -15,6 +15,7 @@ dependencies = [
     "zarr>=3.0",
     "tqdm>=4.66",
     "imagecodecs>=2024.9",
+    "pyarrow>=15",
 ]
 
 [project.scripts]
