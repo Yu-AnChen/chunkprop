@@ -126,11 +126,14 @@ Specify with `--intensity-props`:
 | `intensity_median` | Median pixel intensity                                                                     |
 | `intensity_sum`    | Sum of pixel intensities — useful for counting RNA molecules from FISH images              |
 
+skimage `regionprops` intensity properties are also accepted: `intensity_max`,
+`intensity_min`, `intensity_std`, `centroid_weighted`, `moments_weighted`, etc.
+
 Example:
 
 ```bash
 chunkprop --mask ... --image ... --channel-names ... --output ... \
-        --intensity-props gini_index intensity_median
+        --intensity-props gini_index intensity_median intensity_max
 ```
 
 ## Python API

@@ -73,8 +73,9 @@ def main(argv=None) -> None:
         default=None,
         metavar="PROP",
         help=(
-            "Extra intensity properties beyond intensity_mean. "
-            "Available: gini_index, intensity_median, intensity_sum."
+            "Extra intensity properties beyond intensity_mean: gini_index, "
+            "intensity_median, intensity_sum, or skimage intensity props "
+            "(e.g. intensity_max, intensity_std)."
         ),
     )
 

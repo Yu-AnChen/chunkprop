@@ -222,20 +222,20 @@ def intensity_pass(
     ``len(valid_labels)``, in the same order as ``valid_labels``.
     """
     # Determine which props to compute
-    _props = list(intensity_props) if intensity_props else []
+    _props = list(intensity_props or [])
     builtin_props = tuple(
-        p for p in ["label", "area", "intensity_mean"] + _props if p not in EXTRA_PROPS
+        dict.fromkeys(
+            ["label", "area", "intensity_mean"]
+            + [p for p in _props if p not in EXTRA_PROPS]
+        )
     )
     extra_prop_names = tuple(p for p in _props if p in EXTRA_PROPS)
 
-    # Pre-allocate accumulators indexed by label
+    # Accumulators indexed by label. One per regionprops_table output key
+    # (e.g. 'intensity_mean', 'centroid_weighted-0', 'gini_index'), created on
+    # first sight because multi-valued props expand into several keys.
     best_area = np.zeros(max_label + 1, dtype=np.int64)
-    # Map prop name -> accumulator array
-    # intensity_mean is always present; extras are additional
-    prop_keys = ["intensity_mean"] + list(extra_prop_names)
-    accs: dict[str, np.ndarray] = {
-        k: np.full(max_label + 1, np.nan, dtype=np.float64) for k in prop_keys
-    }
+    accs: dict[str, np.ndarray] = {}
 
     coords = list(iter_chunk_coords(shape, chunk_size, overlap))
 
@@ -306,34 +306,19 @@ def intensity_pass(
                     continue
 
                 best_area[win_labels] = areas[better]
-                for key in prop_keys:
-                    # Extra props may generate columns like 'gini_index' directly
-                    src_key = (
-                        key
-                        if key in chunk_result
-                        else _find_extra_key(chunk_result, key)
-                    )
-                    if src_key is not None:
-                        accs[key][win_labels] = chunk_result[src_key][in_range][better]
+                for key, values in chunk_result.items():
+                    if key in ("label", "area"):
+                        continue
+                    if key not in accs:
+                        accs[key] = np.full(max_label + 1, np.nan, dtype=np.float64)
+                    accs[key][win_labels] = values[in_range][better]
 
-    # Slice to valid labels only
+    # Slice to valid labels only; intensity_mean goes under the bare channel name.
     result: dict[str, np.ndarray] = {}
-    for key in prop_keys:
+    for key, acc in accs.items():
         col_name = channel_name if key == "intensity_mean" else f"{channel_name}_{key}"
-        result[col_name] = accs[key][valid_labels]
-
+        result[col_name] = acc[valid_labels]
     return result
-
-
-def _find_extra_key(chunk_result: dict, prop_name: str) -> str | None:
-    """Find the actual key in chunk_result for an extra property (handles skimage suffixes)."""
-    if prop_name in chunk_result:
-        return prop_name
-    # skimage may name it directly as the function name
-    for k in chunk_result:
-        if k == prop_name or k.startswith(prop_name):
-            return k
-    return None
 
 
 def _load_full_channel(
