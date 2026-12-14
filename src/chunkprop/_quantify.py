@@ -44,6 +44,26 @@ from ._props import EXTRA_PROPS, MORPHOLOGY_PROPS, NAME_MAP, TAIL_COLS
 #                               Worker functions                               #
 # ---------------------------------------------------------------------------- #
 
+# regionprops_table keys in image coordinates -> axis (0 = row, 1 = col).
+# Workers shift them by the chunk origin so results are in global coordinates.
+_COORD_KEYS = {
+    "centroid-0": 0,
+    "centroid-1": 1,
+    "centroid_weighted-0": 0,
+    "centroid_weighted-1": 1,
+    "bbox-0": 0,
+    "bbox-1": 1,
+    "bbox-2": 0,
+    "bbox-3": 1,
+}
+
+
+def _to_global(table: dict, rrs: int, ccs: int) -> dict:
+    for key, axis in _COORD_KEYS.items():
+        if key in table:
+            table[key] = table[key] + (rrs, ccs)[axis]
+    return table
+
 
 def _morph_worker(
     mask_zarr_dir: str,
@@ -52,12 +72,11 @@ def _morph_worker(
     ccs: int,
     cce: int,
     props: tuple[str, ...],
-) -> tuple[dict, int, int]:
+) -> dict:
     z = zarr.open_array(mask_zarr_dir, mode="r")
     chunk = np.asarray(z[rrs:rre, ccs:cce])
     result = skimage.measure.regionprops_table(chunk, properties=props)
-    # Return raw dict + offsets; centroid correction applied in the main process
-    return result, rrs, ccs
+    return _to_global(result, rrs, ccs)
 
 
 def _intensity_worker_tiled(
@@ -86,12 +105,13 @@ def _intensity_worker_tiled(
         raise ValueError(f"Unsupported channel_axis {channel_axis}")
 
     extra_fns = tuple(EXTRA_PROPS[n] for n in extra_prop_names)
-    return skimage.measure.regionprops_table(
+    result = skimage.measure.regionprops_table(
         chunk_mask,
         chunk_img,
         properties=builtin_props,
         extra_properties=extra_fns,
     )
+    return _to_global(result, rrs, ccs)
 
 
 def _intensity_worker_nontiled(
@@ -110,12 +130,13 @@ def _intensity_worker_nontiled(
     chunk_img = full_channel[rrs:rre, ccs:cce]
 
     extra_fns = tuple(EXTRA_PROPS[n] for n in extra_prop_names)
-    return skimage.measure.regionprops_table(
+    result = skimage.measure.regionprops_table(
         chunk_mask,
         chunk_img,
         properties=builtin_props,
         extra_properties=extra_fns,
     )
+    return _to_global(result, rrs, ccs)
 
 
 # ---------------------------------------------------------------------------- #
@@ -158,7 +179,7 @@ def morphology_pass(
             desc="morphology",
             disable=not sys.stderr.isatty(),
         ):
-            chunk_result, rrs, ccs = future.result()
+            chunk_result = future.result()
             labels = chunk_result["label"]
             areas = chunk_result["area"]
             n = len(labels)
@@ -171,11 +192,7 @@ def morphology_pass(
                     continue
                 existing = acc.get(lbl)
                 if existing is None or area > existing["area"]:
-                    row = {k: chunk_result[k][i] for k in chunk_result}
-                    # Apply centroid offset to convert chunk-local → global coords
-                    row["centroid-0"] = row["centroid-0"] + rrs
-                    row["centroid-1"] = row["centroid-1"] + ccs
-                    acc[lbl] = row
+                    acc[lbl] = {k: chunk_result[k][i] for k in chunk_result}
 
     if not acc:
         raise RuntimeError("No labelled cells found in mask.")

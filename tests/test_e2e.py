@@ -185,6 +185,9 @@ def test_multi_chunk_matches_whole_image(tmp_path):
     # One elongated cell spanning three 64-px chunks vertically.
     mask[300:400, 495:505] = n_cells + 1
     tifffile.imwrite(mask_path, mask, tile=(64, 64), compression="zlib")
+    # Non-uniform intensities so weighted centroids differ from plain ones.
+    img = np.random.default_rng(0).integers(1, 1000, (2, 512, 512), dtype=np.uint16)
+    tifffile.imwrite(img_path, img, tile=(64, 64), compression="zlib")
 
     out = str(tmp_path / "output")
     chunkprop.ExtractSingleCells(
@@ -194,14 +197,14 @@ def test_multi_chunk_matches_whole_image(tmp_path):
         output=out,
         n_jobs=2,
         chunk_size=64,
+        mask_props=["bbox"],
+        intensity_props=["centroid_weighted"],
     )
     df = pd.read_csv(list(pathlib.Path(out).glob("*.csv"))[0]).set_index("CellID")
 
-    img = tifffile.imread(img_path)
+    props = ("label", "area", "bbox", "centroid", "intensity_mean", "centroid_weighted")
     ref = pd.DataFrame(
-        skimage.measure.regionprops_table(
-            mask, img[1], properties=("label", "area", "centroid", "intensity_mean")
-        )
+        skimage.measure.regionprops_table(mask, img[1], properties=props)
     ).set_index("label")
 
     assert len(df) == len(ref) == n_cells + 1
@@ -209,6 +212,12 @@ def test_multi_chunk_matches_whole_image(tmp_path):
     np.testing.assert_allclose(df["Y_centroid"], ref["centroid-0"], atol=0.01)
     np.testing.assert_allclose(df["X_centroid"], ref["centroid-1"], atol=0.01)
     np.testing.assert_allclose(df["CH1"], ref["intensity_mean"], atol=1e-3)
+    for i in range(4):
+        np.testing.assert_array_equal(df[f"bbox-{i}"], ref[f"bbox-{i}"])
+    for i in range(2):
+        np.testing.assert_allclose(
+            df[f"CH1_centroid_weighted-{i}"], ref[f"centroid_weighted-{i}"], atol=1e-3
+        )
 
 
 def test_extra_intensity_props(tmp_path):
