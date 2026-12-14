@@ -163,7 +163,6 @@ class Pipeline:
                         chunk_size=self._chunk_size,
                         overlap=overlap,
                         valid_labels=valid_labels,
-                        max_label=max_label,
                         intensity_props=self.intensity_props,
                         executor=executor,
                         n_jobs=self.n_jobs,

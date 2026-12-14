@@ -5,10 +5,11 @@ RAM contract
 ------------
 Morphology pass : dict accumulator — one entry per cell, updated in-place as
                   chunks arrive; no intermediate DataFrames.
-Intensity pass  : pre-allocated numpy arrays of length (max_label + 1) —
-                  one per intensity property plus one for best-area tracking;
-                  updated in-place per chunk; columns added to the output
-                  DataFrame at the end of each channel.
+Intensity pass  : pre-allocated numpy arrays of length n_cells (indexed by
+                  position in the sorted label list, so sparse or huge label
+                  IDs cost nothing) — one per intensity property plus one for
+                  best-area tracking; updated in-place per chunk; columns
+                  added to the output DataFrame at the end of each channel.
 
 Neither pass materialises more than ``n_jobs`` chunks at once.
 
@@ -30,13 +31,12 @@ from contextlib import nullcontext
 import h5py
 import numpy as np
 import pandas as pd
-import skimage.measure
 import tifffile
 import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
 import zarr
 
-from ._chunks import iter_chunk_coords
+from ._chunks import iter_chunk_coords, regionprops_table
 from ._props import EXTRA_PROPS, MORPHOLOGY_PROPS, NAME_MAP, TAIL_COLS
 
 
@@ -75,7 +75,7 @@ def _morph_worker(
 ) -> dict:
     z = zarr.open_array(mask_zarr_dir, mode="r")
     chunk = np.asarray(z[rrs:rre, ccs:cce])
-    result = skimage.measure.regionprops_table(chunk, properties=props)
+    result = regionprops_table(chunk, properties=props)
     return _to_global(result, rrs, ccs)
 
 
@@ -105,7 +105,7 @@ def _intensity_worker_tiled(
         raise ValueError(f"Unsupported channel_axis {channel_axis}")
 
     extra_fns = tuple(EXTRA_PROPS[n] for n in extra_prop_names)
-    result = skimage.measure.regionprops_table(
+    result = regionprops_table(
         chunk_mask,
         chunk_img,
         properties=builtin_props,
@@ -130,7 +130,7 @@ def _intensity_worker_nontiled(
     chunk_img = full_channel[rrs:rre, ccs:cce]
 
     extra_fns = tuple(EXTRA_PROPS[n] for n in extra_prop_names)
-    result = skimage.measure.regionprops_table(
+    result = regionprops_table(
         chunk_mask,
         chunk_img,
         properties=builtin_props,
@@ -226,7 +226,6 @@ def intensity_pass(
     chunk_size: int,
     overlap: int,
     valid_labels: np.ndarray,
-    max_label: int,
     intensity_props: list[str] | None,
     executor: ProcessPoolExecutor,
     n_jobs: int,
@@ -235,6 +234,7 @@ def intensity_pass(
     """
     Quantify one image channel against the mask.
 
+    ``valid_labels`` must be sorted (as returned by the morphology pass).
     Returns a dict mapping column name -> 1-D numpy array of length
     ``len(valid_labels)``, in the same order as ``valid_labels``.
     """
@@ -248,10 +248,12 @@ def intensity_pass(
     )
     extra_prop_names = tuple(p for p in _props if p in EXTRA_PROPS)
 
-    # Accumulators indexed by label. One per regionprops_table output key
-    # (e.g. 'intensity_mean', 'centroid_weighted-0', 'gini_index'), created on
-    # first sight because multi-valued props expand into several keys.
-    best_area = np.zeros(max_label + 1, dtype=np.int64)
+    # Accumulators indexed by position in valid_labels. One per
+    # regionprops_table output key (e.g. 'intensity_mean',
+    # 'centroid_weighted-0', 'gini_index'), created on first sight because
+    # multi-valued props expand into several keys.
+    n_cells = len(valid_labels)
+    best_area = np.zeros(n_cells, dtype=np.int64)
     accs: dict[str, np.ndarray] = {}
 
     coords = list(iter_chunk_coords(shape, chunk_size, overlap))
@@ -307,34 +309,30 @@ def intensity_pass(
                 disable=not sys.stderr.isatty(),
             ):
                 chunk_result = future.result()
-                labels = chunk_result["label"]
+                if len(chunk_result["label"]) == 0:
+                    continue
+
+                # Same mask as the morphology pass, so every label is present.
+                idx = np.searchsorted(valid_labels, chunk_result["label"])
                 areas = chunk_result["area"]
-                if len(labels) == 0:
+                better = areas > best_area[idx]
+                win = idx[better]
+                if len(win) == 0:
                     continue
 
-                # Clip to pre-allocated range (labels outside max_label are background/artifacts)
-                in_range = labels <= max_label
-                labels = labels[in_range]
-                areas = areas[in_range]
-
-                better = areas > best_area[labels]
-                win_labels = labels[better]
-                if len(win_labels) == 0:
-                    continue
-
-                best_area[win_labels] = areas[better]
+                best_area[win] = areas[better]
                 for key, values in chunk_result.items():
                     if key in ("label", "area"):
                         continue
                     if key not in accs:
-                        accs[key] = np.full(max_label + 1, np.nan, dtype=np.float64)
-                    accs[key][win_labels] = values[in_range][better]
+                        accs[key] = np.full(n_cells, np.nan, dtype=np.float64)
+                    accs[key][win] = values[better]
 
-    # Slice to valid labels only; intensity_mean goes under the bare channel name.
+    # intensity_mean goes under the bare channel name.
     result: dict[str, np.ndarray] = {}
     for key, acc in accs.items():
         col_name = channel_name if key == "intensity_mean" else f"{channel_name}_{key}"
-        result[col_name] = acc[valid_labels]
+        result[col_name] = acc
     return result
 
 
