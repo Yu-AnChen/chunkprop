@@ -244,12 +244,17 @@ def test_extra_intensity_props(tmp_path):
         np.testing.assert_allclose(df[f"CH{ch}_gini_index"], 0, atol=1e-4)
 
 
-def test_large_label_ids(tmp_path):
-    """Sparse, huge label IDs must not size arrays by max label (~16 GB here)."""
-    offset = 2_000_000_000
+@pytest.mark.parametrize(
+    "dtype, offset",
+    [
+        (np.int32, 2_000_000_000),  # huge IDs: no label-sized arrays (~16 GB)
+        (np.uint32, 3_000_000_000),  # above int32 max: must not wrap
+    ],
+)
+def test_large_label_ids(tmp_path, dtype, offset):
     mask_path, img_path, markers, _, n_cells = make_synthetic_data(tmp_path)
-    mask = tifffile.imread(mask_path)
-    mask[mask > 0] += offset
+    mask = tifffile.imread(mask_path).astype(dtype)
+    mask[mask > 0] += dtype(offset)
     tifffile.imwrite(mask_path, mask, tile=(128, 128), compression="zlib")
 
     out = tmp_path / "output"

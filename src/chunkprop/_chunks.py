@@ -60,12 +60,15 @@ def mask_to_zarr(mask_path: str, chunk_size: int, store_path: str) -> None:
         if not isinstance(src, zarr.Array):
             src = src[str(0)]  # OME-TIFF group hierarchy — take first array
         h, w = int(src.shape[-2]), int(src.shape[-1])
+        # Keep integer label dtypes as-is: casting uint32/int64 labels to
+        # int32 silently wraps IDs above 2**31.
+        dtype = src.dtype if np.issubdtype(src.dtype, np.integer) else np.int32
 
         dst = zarr.open_array(
             pathlib.Path(store_path),
             mode="w",
             shape=(h, w),
-            dtype=np.int32,
+            dtype=dtype,
             chunks=(chunk_size, chunk_size),
         )
 
