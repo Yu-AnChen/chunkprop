@@ -211,6 +211,28 @@ def test_multi_chunk_matches_whole_image(tmp_path):
     np.testing.assert_allclose(df["CH1"], ref["intensity_mean"], atol=1e-3)
 
 
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"mask_props": ["gini_index"]},  # custom intensity prop
+        {"mask_props": ["intensity_max"]},  # needs an intensity image
+        {"mask_props": ["coords"]},  # non-scalar
+        {"intensity_props": ["solidity"]},  # morphology, not intensity
+        {"intensity_props": ["no_such_prop"]},
+    ],
+)
+def test_invalid_props_rejected(tmp_path, kwargs):
+    mask_path, img_path, markers, _, _ = make_synthetic_data(tmp_path)
+    with pytest.raises(ValueError, match="Unsupported"):
+        chunkprop.Pipeline(
+            mask_paths=[mask_path],
+            img_path=img_path,
+            marker_csv_path=markers,
+            output_dir=str(tmp_path / "output"),
+            **kwargs,
+        )
+
+
 def test_chunk_size_snap():
     from chunkprop._chunks import compute_chunk_size
 

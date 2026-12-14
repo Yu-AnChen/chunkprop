@@ -12,7 +12,12 @@ import numpy as np
 
 from ._chunks import compute_chunk_size, compute_overlap, mask_to_zarr
 from ._io import get_img_metadata, load_marker_csv, validate_masks, write_table
-from ._props import apply_precision, validate_props
+from ._props import (
+    INTENSITY_PROPS_ALLOWED,
+    MASK_PROPS_ALLOWED,
+    apply_precision,
+    validate_props,
+)
 from ._quantify import build_output, intensity_pass, morphology_pass
 
 log = logging.getLogger(__name__)
@@ -55,8 +60,8 @@ class Pipeline:
         chunk_size: int | None = None,
         output_format: str = "csv",
     ) -> None:
-        validate_props(mask_props)
-        validate_props(intensity_props)
+        validate_props(mask_props, MASK_PROPS_ALLOWED, "mask")
+        validate_props(intensity_props, INTENSITY_PROPS_ALLOWED, "intensity")
         mask_shape = validate_masks(mask_paths)
 
         self.mask_paths = mask_paths

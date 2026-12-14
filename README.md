@@ -68,7 +68,7 @@ chunkprop \
 | `--output`          | required | Output directory                                                                                                                                            |
 | `--n-jobs`          | `4`      | Number of parallel workers                                                                                                                                  |
 | `--chunk-size`      | auto     | Chunk size in pixels — must be divisible by 16. Defaults to the nearest multiple of the image tile size that is close to 4096 (e.g. tile=1240 → chunk=3720) |
-| `--mask-props`      | —        | Extra morphological properties (skimage `regionprops` names)                                                                                                |
+| `--mask-props`      | —        | Extra morphological properties (scalar skimage `regionprops` names that need no intensity image, e.g. `perimeter`, `bbox`)                                 |
 | `--intensity-props` | —        | Extra intensity properties (see below)                                                                                                                      |
 | `--output-format`   | `csv`    | `csv` or `parquet`                                                                                                                                          |
 

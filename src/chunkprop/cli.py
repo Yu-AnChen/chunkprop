@@ -61,7 +61,10 @@ def main(argv=None) -> None:
         nargs="+",
         default=None,
         metavar="PROP",
-        help="Additional morphological properties (skimage regionprops names).",
+        help=(
+            "Additional morphological properties (scalar skimage regionprops "
+            "names that need no intensity image, e.g. perimeter, bbox)."
+        ),
     )
     parser.add_argument(
         "--intensity-props",
