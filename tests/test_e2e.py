@@ -12,6 +12,7 @@ import pathlib
 
 import numpy as np
 import pandas as pd
+import skimage.measure
 import tifffile
 import pytest
 
@@ -100,11 +101,16 @@ def test_centroids_are_global(tmp_path):
         tmp_path,
         img_h=512,
         img_w=512,
-        tile_size=64,  # small tiles → many chunks
+        tile_size=64,
     )
     out = str(tmp_path / "output")
     chunkprop.ExtractSingleCells(
-        masks=[mask_path], image=img_path, channel_names=markers, output=out, n_jobs=2
+        masks=[mask_path],
+        image=img_path,
+        channel_names=markers,
+        output=out,
+        n_jobs=2,
+        chunk_size=64,  # auto size would be 4096 → a single chunk
     )
     df = pd.read_csv(list(pathlib.Path(out).glob("*.csv"))[0])
     df = df.set_index("CellID")
@@ -168,6 +174,41 @@ def test_intensity_values(tmp_path):
             assert abs(got - expected) < 1.0, (
                 f"Cell {cell_id} CH{ch}: expected {expected}, got {got}"
             )
+
+
+def test_multi_chunk_matches_whole_image(tmp_path):
+    """Chunked results must equal regionprops on the whole, unchunked image."""
+    mask_path, img_path, markers, _, n_cells = make_synthetic_data(
+        tmp_path, n_cells=200, n_channels=2, tile_size=64
+    )
+    mask = tifffile.imread(mask_path)
+    # One elongated cell spanning three 64-px chunks vertically.
+    mask[300:400, 495:505] = n_cells + 1
+    tifffile.imwrite(mask_path, mask, tile=(64, 64), compression="zlib")
+
+    out = str(tmp_path / "output")
+    chunkprop.ExtractSingleCells(
+        masks=[mask_path],
+        image=img_path,
+        channel_names=markers,
+        output=out,
+        n_jobs=2,
+        chunk_size=64,
+    )
+    df = pd.read_csv(list(pathlib.Path(out).glob("*.csv"))[0]).set_index("CellID")
+
+    img = tifffile.imread(img_path)
+    ref = pd.DataFrame(
+        skimage.measure.regionprops_table(
+            mask, img[1], properties=("label", "area", "centroid", "intensity_mean")
+        )
+    ).set_index("label")
+
+    assert len(df) == len(ref) == n_cells + 1
+    np.testing.assert_array_equal(df["Area"], ref["area"])
+    np.testing.assert_allclose(df["Y_centroid"], ref["centroid-0"], atol=0.01)
+    np.testing.assert_allclose(df["X_centroid"], ref["centroid-1"], atol=0.01)
+    np.testing.assert_allclose(df["CH1"], ref["intensity_mean"], atol=1e-3)
 
 
 def test_chunk_size_snap():
