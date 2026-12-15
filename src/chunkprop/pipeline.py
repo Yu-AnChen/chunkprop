@@ -174,6 +174,7 @@ class Pipeline:
                     executor=executor,
                     n_jobs=self.n_jobs,
                     channel_axis=self._img_meta["channel_axis"],
+                    areas=[df["Area"].to_numpy() for df in morph_dfs],
                 )
 
         for mask_path, morph_df, arrays in zip(

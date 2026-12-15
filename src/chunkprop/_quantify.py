@@ -128,6 +128,69 @@ def _quantify_masks(
     ]
 
 
+def _read_channel(
+    img_path: str,
+    channel_idx: int,
+    rrs: int,
+    rre: int,
+    ccs: int,
+    cce: int,
+    channel_axis: int | None,
+) -> np.ndarray:
+    img_z = _open_image(img_path)
+    if channel_axis is None:
+        return np.asarray(img_z[rrs:rre, ccs:cce])
+    if channel_axis == 0:
+        return np.asarray(img_z[channel_idx, rrs:rre, ccs:cce])
+    if channel_axis == 2:
+        return np.asarray(img_z[rrs:rre, ccs:cce, channel_idx])
+    raise ValueError(f"Unsupported channel_axis {channel_axis}")
+
+
+def _mean_worker_tiled(
+    mask_zarr_dirs: tuple[str, ...],
+    img_path: str,
+    channel_idxs: tuple[int, ...],
+    rrs: int,
+    rre: int,
+    ccs: int,
+    cce: int,
+    channel_axis: int | None,
+) -> list[tuple[np.ndarray, np.ndarray, list[np.ndarray]]]:
+    """
+    Per-label pixel counts and per-channel intensity sums for one chunk (no
+    overlap needed: sums from different chunks add up exactly).
+    Returns, per mask, ``(labels, counts, [sums per channel])``, label 0 dropped.
+    """
+    per_mask = []  # (bins, n_bins, selected bins) per mask
+    results = []
+    for chunk_mask in _read_masks(mask_zarr_dirs, rrs, rre, ccs, cce):
+        flat = chunk_mask.ravel()
+        if flat.size and flat.max() > flat.size:
+            # Huge label IDs: bin by position among this chunk's labels.
+            uniq, bins = np.unique(flat, return_inverse=True)
+            counts = np.bincount(bins, minlength=len(uniq))
+            sel = np.flatnonzero(uniq != 0)
+            labels = uniq[sel]
+        else:
+            bins = flat.astype(np.intp, copy=False)  # bincount rejects uint64
+            counts = np.bincount(bins)
+            sel = np.flatnonzero(counts)
+            sel = sel[sel != 0]
+            labels = sel
+        per_mask.append((bins, len(counts), sel))
+        results.append((labels, counts[sel], []))
+
+    for channel_idx in channel_idxs:
+        chunk_img = _read_channel(
+            img_path, channel_idx, rrs, rre, ccs, cce, channel_axis
+        )
+        weights = chunk_img.ravel()
+        for (bins, n_bins, sel), (_, _, sums) in zip(per_mask, results):
+            sums.append(np.bincount(bins, weights=weights, minlength=n_bins)[sel])
+    return results
+
+
 def _intensity_worker_tiled(
     mask_zarr_dirs: tuple[str, ...],
     img_path: str,
@@ -146,17 +209,11 @@ def _intensity_worker_tiled(
     Returns ``results[channel][mask]``.
     """
     chunk_masks = _read_masks(mask_zarr_dirs, rrs, rre, ccs, cce)
-    img_z = _open_image(img_path)
     results = []
     for channel_idx in channel_idxs:
-        if channel_axis is None:
-            chunk_img = np.asarray(img_z[rrs:rre, ccs:cce])
-        elif channel_axis == 0:
-            chunk_img = np.asarray(img_z[channel_idx, rrs:rre, ccs:cce])
-        elif channel_axis == 2:
-            chunk_img = np.asarray(img_z[rrs:rre, ccs:cce, channel_idx])
-        else:
-            raise ValueError(f"Unsupported channel_axis {channel_axis}")
+        chunk_img = _read_channel(
+            img_path, channel_idx, rrs, rre, ccs, cce, channel_axis
+        )
         results.append(
             _quantify_masks(
                 chunk_masks, chunk_img, rrs, ccs, builtin_props, extra_prop_names
@@ -293,9 +350,14 @@ def intensity_pass(
     executor: ProcessPoolExecutor,
     n_jobs: int,
     channel_axis: int | None = None,
+    areas: list[np.ndarray] | None = None,
 ) -> list[dict[str, np.ndarray]]:
     """
     Quantify every channel against every mask.
+
+    When only the default ``intensity_mean`` is requested on a tiled image,
+    see ``_mean_pass``: exact sums over non-overlapping chunks, checked
+    against ``areas`` (the morphology pass's Area per mask).
 
     Tiled images run chunk-major: each task covers one chunk and a group of
     channels, reading the mask chunks once and the image one channel at a
@@ -314,6 +376,19 @@ def intensity_pass(
         )
     )
     extra_prop_names = tuple(p for p in _props if p in EXTRA_PROPS)
+    if not _props and img_format == "tiff_tiled":
+        return _mean_pass(
+            mask_zarr_dirs,
+            img_path,
+            shape,
+            channel_names,
+            chunk_size,
+            valid_labels,
+            areas,
+            executor,
+            n_jobs,
+            channel_axis,
+        )
     props = (builtin_props, extra_prop_names)
     mask_dirs = tuple(mask_zarr_dirs)
     coords = list(iter_chunk_coords(shape, chunk_size, overlap))
@@ -380,6 +455,65 @@ def intensity_pass(
             for key, acc in channel_accs.items()
         }
         for mask_accs in accs
+    ]
+
+
+def _mean_pass(
+    mask_zarr_dirs: list[str],
+    img_path: str,
+    shape: tuple[int, int],
+    channel_names: list[str],
+    chunk_size: int,
+    valid_labels: list[np.ndarray],
+    areas: list[np.ndarray] | None,
+    executor: ProcessPoolExecutor,
+    n_jobs: int,
+    channel_axis: int | None,
+) -> list[dict[str, np.ndarray]]:
+    """
+    Mean intensity as (sum of pixel values) / (pixel count), accumulated over
+    non-overlapping, tile-aligned chunks. Exact for cells of any size, and
+    decodes each image tile once. The per-cell pixel count must equal the
+    morphology pass's Area; a mismatch means a labelling bug and raises.
+    """
+    coords = list(iter_chunk_coords(shape, chunk_size, overlap=0))
+    groups = _channel_groups(len(channel_names), len(coords), n_jobs)
+    log.info(
+        "Intensity pass (sum-based mean): %d chunks x %d channel group(s)",
+        len(coords),
+        len(groups),
+    )
+    mask_dirs = tuple(mask_zarr_dirs)
+    counts = [np.zeros(len(v), dtype=np.int64) for v in valid_labels]
+    sums = [np.zeros((len(channel_names), len(v))) for v in valid_labels]
+
+    futures = [
+        (g, group, executor.submit(_mean_worker_tiled, mask_dirs, img_path, group,
+                                   *chunk, channel_axis))
+        for chunk in coords
+        for g, group in enumerate(groups)
+    ]  # fmt: skip
+    with logging_redirect_tqdm():
+        for g, group, future in tqdm.tqdm(
+            futures, desc="intensity", leave=False, disable=not sys.stderr.isatty()
+        ):
+            for m, (labels, chunk_counts, chunk_sums) in enumerate(future.result()):
+                idx = np.searchsorted(valid_labels[m], labels)
+                if g == 0:
+                    counts[m][idx] += chunk_counts
+                for ch, channel_sums in zip(group, chunk_sums):
+                    sums[m][ch, idx] += channel_sums
+
+    if areas is not None:
+        for m, (c, a) in enumerate(zip(counts, areas)):
+            if not np.array_equal(c, a):
+                bad = int(np.sum(c != a))
+                raise RuntimeError(
+                    f"Mask {m}: pixel counts disagree with Area for {bad} cells."
+                )
+    return [
+        {name: s[ch] / c for ch, name in enumerate(channel_names)}
+        for s, c in zip(sums, counts)
     ]
 
 
