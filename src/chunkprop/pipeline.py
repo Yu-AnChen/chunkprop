@@ -112,48 +112,61 @@ class Pipeline:
         )
 
     def run(self) -> None:
-        for mask_path in self.mask_paths:
-            log.info("Processing mask: %s", os.path.basename(mask_path))
-            self._run_mask(mask_path)
-
-    def _run_mask(self, mask_path: str) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            mask_zarr_dir = os.path.join(tmp_dir, "mask.zarr")
+            # Convert every mask first so one image pass can serve them all.
+            mask_zarr_dirs = []
+            overlaps = []
+            for i, mask_path in enumerate(self.mask_paths):
+                log.info(
+                    "Converting mask to zarr store: %s", os.path.basename(mask_path)
+                )
+                mask_zarr_dir = os.path.join(tmp_dir, f"mask{i}.zarr")
+                mask_to_zarr(mask_path, self._chunk_size, mask_zarr_dir)
+                overlaps.append(
+                    compute_overlap(
+                        mask_zarr_dir, self._mask_shape, self._chunk_size, self.n_jobs
+                    )
+                )
+                mask_zarr_dirs.append(mask_zarr_dir)
 
-            log.info("Converting mask to zarr store")
-            mask_to_zarr(mask_path, self._chunk_size, mask_zarr_dir)
-
-            # Compute required overlap
-            overlap = compute_overlap(
-                mask_zarr_dir, self._mask_shape, self._chunk_size, self.n_jobs
-            )
-            log.info("Overlap: %d px", overlap)
+            # All masks share the same chunk windows, so use the largest
+            # overlap: extra context never changes a whole cell's result. The
+            # morphology pass uses the same windows as the intensity pass, so
+            # cells larger than the overlap cap still resolve to the same piece.
+            overlap = max(overlaps)
+            log.info("Overlap: %d px (per mask: %s)", overlap, overlaps)
 
             # Single process pool shared across morphology + all intensity passes
             # to avoid per-channel process spawn overhead.
             with ProcessPoolExecutor(max_workers=self.n_jobs) as executor:
-                # Morphology pass
-                morph_df = morphology_pass(
-                    mask_zarr_dir,
-                    self._mask_shape,
-                    self._chunk_size,
-                    overlap,
-                    self.mask_props,
-                    executor,
-                )
-                valid_labels = morph_df["CellID"].to_numpy(dtype=np.int64)
-                max_label = int(valid_labels.max())
-                log.info(
-                    "Cells found: %d  (max label: %d)", len(valid_labels), max_label
-                )
+                morph_dfs = []
+                for mask_path, mask_zarr_dir in zip(self.mask_paths, mask_zarr_dirs):
+                    morph_df = morphology_pass(
+                        mask_zarr_dir,
+                        self._mask_shape,
+                        self._chunk_size,
+                        overlap,
+                        self.mask_props,
+                        executor,
+                    )
+                    log.info(
+                        "%s: %d cells (max label: %d)",
+                        os.path.basename(mask_path),
+                        len(morph_df),
+                        int(morph_df["CellID"].max()),
+                    )
+                    morph_dfs.append(morph_df)
+                valid_labels = [
+                    df["CellID"].to_numpy(dtype=np.int64) for df in morph_dfs
+                ]
 
-                # Intensity passes — one per channel
+                # Intensity passes — one per channel, each covering every mask
                 n_channels = len(self._channel_names)
-                channel_arrays: dict[str, np.ndarray] = {}
+                channel_arrays: list[dict[str, np.ndarray]] = [{} for _ in morph_dfs]
                 for ch_idx, ch_name in enumerate(self._channel_names):
                     log.info("Channel %d/%d: %s", ch_idx + 1, n_channels, ch_name)
-                    ch_arrays = intensity_pass(
-                        mask_zarr_dir=mask_zarr_dir,
+                    per_mask = intensity_pass(
+                        mask_zarr_dirs=mask_zarr_dirs,
                         img_path=self.img_path,
                         img_format=self._img_mode,
                         hdf5_key=self._img_meta["hdf5_key"],
@@ -168,17 +181,19 @@ class Pipeline:
                         n_jobs=self.n_jobs,
                         channel_axis=self._img_meta["channel_axis"],
                     )
-                    channel_arrays.update(ch_arrays)
+                    for acc, arrays in zip(channel_arrays, per_mask):
+                        acc.update(arrays)
 
-        # Build final DataFrame (one allocation, outside tempdir)
-        result = build_output(morph_df, channel_arrays)
-        result = apply_precision(result)
-
-        out_path = write_table(
-            result,
-            self.output_dir,
-            mask_path,
-            self.img_path,
-            self.output_format,
-        )
-        log.info("Written: %s", out_path)
+        for mask_path, morph_df, arrays in zip(
+            self.mask_paths, morph_dfs, channel_arrays
+        ):
+            # Build final DataFrame (one allocation, outside tempdir)
+            result = apply_precision(build_output(morph_df, arrays))
+            out_path = write_table(
+                result,
+                self.output_dir,
+                mask_path,
+                self.img_path,
+                self.output_format,
+            )
+            log.info("Written: %s", out_path)
