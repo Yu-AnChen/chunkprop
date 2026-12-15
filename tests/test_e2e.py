@@ -13,6 +13,7 @@ import pathlib
 import numpy as np
 import pandas as pd
 import skimage.measure
+import skimage.morphology
 import tifffile
 import pytest
 
@@ -218,6 +219,51 @@ def test_multi_chunk_matches_whole_image(tmp_path):
         np.testing.assert_allclose(
             df[f"CH1_centroid_weighted-{i}"], ref[f"centroid_weighted-{i}"], atol=1e-3
         )
+
+
+def test_multiple_masks_share_one_image_pass(tmp_path):
+    """
+    Masks quantified together (one image read per chunk, shared overlap) must
+    each match whole-image regionprops, even when only one of them needs a
+    large overlap.
+    """
+    cell_path, img_path, markers, _, n_cells = make_synthetic_data(
+        tmp_path, n_cells=200, n_channels=2, tile_size=64
+    )
+    cell = tifffile.imread(cell_path)
+    cell[300:400, 495:505] = n_cells + 1  # needs a large overlap
+    tifffile.imwrite(cell_path, cell, tile=(64, 64), compression="zlib")
+    # Second mask: shrunken cells, sparse labels, no elongated cell.
+    nucleus = np.where(skimage.morphology.erosion(cell, np.ones((7, 7))) > 0, cell, 0)
+    nucleus[300:400, 495:505] = 0
+    nucleus = np.where(nucleus > 0, nucleus * 7, 0).astype(np.int32)
+    nucleus_path = str(tmp_path / "nucleus.ome.tif")
+    tifffile.imwrite(nucleus_path, nucleus, tile=(64, 64), compression="zlib")
+    img = np.random.default_rng(1).integers(1, 1000, (2, 512, 512), dtype=np.uint16)
+    tifffile.imwrite(img_path, img, tile=(64, 64), compression="zlib")
+
+    out = tmp_path / "output"
+    chunkprop.ExtractSingleCells(
+        masks=[cell_path, nucleus_path],
+        image=img_path,
+        channel_names=markers,
+        output=str(out),
+        n_jobs=2,
+        chunk_size=64,
+    )
+
+    for mask, stem in ((cell, "mask"), (nucleus, "nucleus")):
+        (csv,) = out.glob(f"*_{stem}.csv")
+        df = pd.read_csv(csv).set_index("CellID")
+        for ch in range(2):
+            ref = pd.DataFrame(
+                skimage.measure.regionprops_table(
+                    mask, img[ch], properties=("label", "area", "intensity_mean")
+                )
+            ).set_index("label")
+            assert df.index.equals(ref.index)
+            np.testing.assert_array_equal(df["Area"], ref["area"])
+            np.testing.assert_allclose(df[f"CH{ch}"], ref["intensity_mean"], atol=1e-3)
 
 
 def test_extra_intensity_props(tmp_path):
