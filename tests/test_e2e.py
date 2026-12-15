@@ -221,12 +221,14 @@ def test_multi_chunk_matches_whole_image(tmp_path):
         )
 
 
-def test_multiple_masks_share_one_image_pass(tmp_path):
+@pytest.mark.parametrize("tasks_per_worker", [8, 64])  # 1 and 2 channel groups
+def test_multiple_masks_share_one_image_pass(tmp_path, monkeypatch, tasks_per_worker):
     """
     Masks quantified together (one image read per chunk, shared overlap) must
     each match whole-image regionprops, even when only one of them needs a
-    large overlap.
+    large overlap, with channels done in one group per chunk or split.
     """
+    monkeypatch.setattr(chunkprop._quantify, "_TASKS_PER_WORKER", tasks_per_worker)
     cell_path, img_path, markers, _, n_cells = make_synthetic_data(
         tmp_path, n_cells=200, n_channels=2, tile_size=64
     )
@@ -383,6 +385,19 @@ def test_invalid_props_rejected(tmp_path, kwargs):
             output_dir=str(tmp_path / "output"),
             **kwargs,
         )
+
+
+def test_channel_groups():
+    from chunkprop._quantify import _channel_groups
+
+    # Enough chunks for every worker: all channels share one mask read.
+    assert _channel_groups(40, n_chunks=42, n_jobs=4) == [tuple(range(40))]
+    # Few chunks: split channels so 8 workers get ~8 tasks each.
+    groups = _channel_groups(40, n_chunks=42, n_jobs=8)
+    assert [len(g) for g in groups] == [20, 20]
+    assert sum(groups, ()) == tuple(range(40))
+    # Never more groups than channels.
+    assert len(_channel_groups(3, n_chunks=1, n_jobs=8)) == 3
 
 
 def test_chunk_size_snap():

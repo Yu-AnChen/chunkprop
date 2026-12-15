@@ -160,29 +160,21 @@ class Pipeline:
                     df["CellID"].to_numpy(dtype=np.int64) for df in morph_dfs
                 ]
 
-                # Intensity passes — one per channel, each covering every mask
-                n_channels = len(self._channel_names)
-                channel_arrays: list[dict[str, np.ndarray]] = [{} for _ in morph_dfs]
-                for ch_idx, ch_name in enumerate(self._channel_names):
-                    log.info("Channel %d/%d: %s", ch_idx + 1, n_channels, ch_name)
-                    per_mask = intensity_pass(
-                        mask_zarr_dirs=mask_zarr_dirs,
-                        img_path=self.img_path,
-                        img_format=self._img_mode,
-                        hdf5_key=self._img_meta["hdf5_key"],
-                        shape=self._mask_shape,
-                        channel_idx=ch_idx,
-                        channel_name=ch_name,
-                        chunk_size=self._chunk_size,
-                        overlap=overlap,
-                        valid_labels=valid_labels,
-                        intensity_props=self.intensity_props,
-                        executor=executor,
-                        n_jobs=self.n_jobs,
-                        channel_axis=self._img_meta["channel_axis"],
-                    )
-                    for acc, arrays in zip(channel_arrays, per_mask):
-                        acc.update(arrays)
+                channel_arrays = intensity_pass(
+                    mask_zarr_dirs=mask_zarr_dirs,
+                    img_path=self.img_path,
+                    img_format=self._img_mode,
+                    hdf5_key=self._img_meta["hdf5_key"],
+                    shape=self._mask_shape,
+                    channel_names=self._channel_names,
+                    chunk_size=self._chunk_size,
+                    overlap=overlap,
+                    valid_labels=valid_labels,
+                    intensity_props=self.intensity_props,
+                    executor=executor,
+                    n_jobs=self.n_jobs,
+                    channel_axis=self._img_meta["channel_axis"],
+                )
 
         for mask_path, morph_df, arrays in zip(
             self.mask_paths, morph_dfs, channel_arrays

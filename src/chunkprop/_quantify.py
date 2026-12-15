@@ -9,9 +9,9 @@ Intensity pass  : pre-allocated numpy arrays of length n_cells per mask
                   (indexed by position in the sorted label list, so sparse or
                   huge label IDs cost nothing) — one per intensity property
                   plus one for best-area tracking; updated in-place per chunk.
-                  Each image chunk is read once and measured against all
-                  masks, so a worker holds one image chunk plus one chunk per
-                  mask.
+                  Tasks are (chunk, channel group): a worker reads the mask
+                  chunks once and the image one channel at a time, so it holds
+                  one chunk per mask plus one image chunk.
 
 Neither pass materialises more than ``n_jobs`` chunks at once.
 
@@ -27,9 +27,9 @@ did not move the needle on peak RSS because the worker process memory footprint
 """
 
 import functools
+import logging
 import sys
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from contextlib import nullcontext
 
 import h5py
 import numpy as np
@@ -41,6 +41,8 @@ import zarr
 
 from ._chunks import iter_chunk_coords, regionprops_table
 from ._props import EXTRA_PROPS, MORPHOLOGY_PROPS, NAME_MAP, TAIL_COLS
+
+log = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------- #
@@ -92,36 +94,44 @@ def _open_image(img_path: str) -> zarr.Array:
     return zarr.open(tifffile.imread(img_path, aszarr=True, level=0), mode="r")
 
 
+def _read_masks(
+    mask_zarr_dirs: tuple[str, ...], rrs: int, rre: int, ccs: int, cce: int
+) -> list[np.ndarray]:
+    return [
+        np.asarray(zarr.open_array(d, mode="r")[rrs:rre, ccs:cce])
+        for d in mask_zarr_dirs
+    ]
+
+
 def _quantify_masks(
-    mask_zarr_dirs: tuple[str, ...],
+    chunk_masks: list[np.ndarray],
     chunk_img: np.ndarray,
     rrs: int,
-    rre: int,
     ccs: int,
-    cce: int,
     builtin_props: tuple[str, ...],
     extra_prop_names: tuple[str, ...],
 ) -> list[dict]:
-    """Run regionprops for every mask against one already-read image chunk."""
+    """Run regionprops for every mask chunk against one image chunk."""
     extra_fns = tuple(EXTRA_PROPS[n] for n in extra_prop_names)
-    results = []
-    for mask_zarr_dir in mask_zarr_dirs:
-        mask_z = zarr.open_array(mask_zarr_dir, mode="r")
-        chunk_mask = np.asarray(mask_z[rrs:rre, ccs:cce])
-        result = regionprops_table(
-            chunk_mask,
-            chunk_img,
-            properties=builtin_props,
-            extra_properties=extra_fns,
+    return [
+        _to_global(
+            regionprops_table(
+                chunk_mask,
+                chunk_img,
+                properties=builtin_props,
+                extra_properties=extra_fns,
+            ),
+            rrs,
+            ccs,
         )
-        results.append(_to_global(result, rrs, ccs))
-    return results
+        for chunk_mask in chunk_masks
+    ]
 
 
 def _intensity_worker_tiled(
     mask_zarr_dirs: tuple[str, ...],
     img_path: str,
-    channel_idx: int,
+    channel_idxs: tuple[int, ...],
     rrs: int,
     rre: int,
     ccs: int,
@@ -129,19 +139,30 @@ def _intensity_worker_tiled(
     builtin_props: tuple[str, ...],
     extra_prop_names: tuple[str, ...],
     channel_axis: int | None,
-) -> list[dict]:
+) -> list[list[dict]]:
+    """
+    Quantify a group of channels in one chunk. The mask chunks are read once
+    and reused for every channel; only one channel chunk is held at a time.
+    Returns ``results[channel][mask]``.
+    """
+    chunk_masks = _read_masks(mask_zarr_dirs, rrs, rre, ccs, cce)
     img_z = _open_image(img_path)
-    if channel_axis is None:
-        chunk_img = np.asarray(img_z[rrs:rre, ccs:cce])
-    elif channel_axis == 0:
-        chunk_img = np.asarray(img_z[channel_idx, rrs:rre, ccs:cce])
-    elif channel_axis == 2:
-        chunk_img = np.asarray(img_z[rrs:rre, ccs:cce, channel_idx])
-    else:
-        raise ValueError(f"Unsupported channel_axis {channel_axis}")
-    return _quantify_masks(
-        mask_zarr_dirs, chunk_img, rrs, rre, ccs, cce, builtin_props, extra_prop_names
-    )
+    results = []
+    for channel_idx in channel_idxs:
+        if channel_axis is None:
+            chunk_img = np.asarray(img_z[rrs:rre, ccs:cce])
+        elif channel_axis == 0:
+            chunk_img = np.asarray(img_z[channel_idx, rrs:rre, ccs:cce])
+        elif channel_axis == 2:
+            chunk_img = np.asarray(img_z[rrs:rre, ccs:cce, channel_idx])
+        else:
+            raise ValueError(f"Unsupported channel_axis {channel_axis}")
+        results.append(
+            _quantify_masks(
+                chunk_masks, chunk_img, rrs, ccs, builtin_props, extra_prop_names
+            )
+        )
+    return results
 
 
 def _intensity_worker_nontiled(
@@ -153,12 +174,15 @@ def _intensity_worker_nontiled(
     cce: int,
     builtin_props: tuple[str, ...],
     extra_prop_names: tuple[str, ...],
-) -> list[dict]:
+) -> list[list[dict]]:
     """Used for non-tiled TIFFs and HDF5 (full channel already in RAM)."""
+    chunk_masks = _read_masks(mask_zarr_dirs, rrs, rre, ccs, cce)
     chunk_img = full_channel[rrs:rre, ccs:cce]
-    return _quantify_masks(
-        mask_zarr_dirs, chunk_img, rrs, rre, ccs, cce, builtin_props, extra_prop_names
-    )
+    return [
+        _quantify_masks(
+            chunk_masks, chunk_img, rrs, ccs, builtin_props, extra_prop_names
+        )
+    ]
 
 
 # ---------------------------------------------------------------------------- #
@@ -239,14 +263,29 @@ def morphology_pass(
 # ---------------------------------------------------------------------------- #
 
 
+# Fewest channel groups that still give each worker this many tasks: every
+# channel in a group shares one mask read, but too few tasks leave workers idle
+# while the last chunks finish.
+_TASKS_PER_WORKER = 8
+
+
+def _channel_groups(
+    n_channels: int, n_chunks: int, n_jobs: int
+) -> list[tuple[int, ...]]:
+    n_groups = min(n_channels, max(1, -(-_TASKS_PER_WORKER * n_jobs // n_chunks)))
+    return [
+        tuple(int(c) for c in group)
+        for group in np.array_split(np.arange(n_channels), n_groups)
+    ]
+
+
 def intensity_pass(
     mask_zarr_dirs: list[str],
     img_path: str,
     img_format: str,
     hdf5_key: str | None,
     shape: tuple[int, int],
-    channel_idx: int,
-    channel_name: str,
+    channel_names: list[str],
     chunk_size: int,
     overlap: int,
     valid_labels: list[np.ndarray],
@@ -256,16 +295,17 @@ def intensity_pass(
     channel_axis: int | None = None,
 ) -> list[dict[str, np.ndarray]]:
     """
-    Quantify one image channel against every mask.
+    Quantify every channel against every mask.
 
-    Each image chunk is read and decoded once and measured against all masks,
-    so adding a mask costs regionprops time but no extra image I/O.
+    Tiled images run chunk-major: each task covers one chunk and a group of
+    channels, reading the mask chunks once and the image one channel at a
+    time, and measuring each image chunk against all masks. Non-tiled TIFF and
+    HDF5 load a full channel at a time, so they run channel by channel.
 
     ``valid_labels[m]`` must be sorted (as returned by the morphology pass for
     mask ``m``). Returns one dict per mask, mapping column name -> 1-D numpy
-    array of length ``len(valid_labels[m])``, in the same order.
+    array of length ``len(valid_labels[m])``, columns in channel order.
     """
-    # Determine which props to compute
     _props = list(intensity_props or [])
     builtin_props = tuple(
         dict.fromkeys(
@@ -274,104 +314,119 @@ def intensity_pass(
         )
     )
     extra_prop_names = tuple(p for p in _props if p in EXTRA_PROPS)
+    props = (builtin_props, extra_prop_names)
     mask_dirs = tuple(mask_zarr_dirs)
-
-    # Accumulators indexed by position in valid_labels, one set per mask. One
-    # per regionprops_table output key (e.g. 'intensity_mean',
-    # 'centroid_weighted-0', 'gini_index'), created on first sight because
-    # multi-valued props expand into several keys.
-    best_area = [np.zeros(len(v), dtype=np.int64) for v in valid_labels]
-    accs: list[dict[str, np.ndarray]] = [{} for _ in valid_labels]
-
     coords = list(iter_chunk_coords(shape, chunk_size, overlap))
+    n_channels = len(channel_names)
+
+    # accs[mask][channel]: regionprops_table output key (e.g. 'intensity_mean',
+    # 'centroid_weighted-0', 'gini_index') -> array indexed by position in
+    # valid_labels[mask], created on first sight because multi-valued props
+    # expand into several keys.
+    accs: list[list[dict[str, np.ndarray]]] = [
+        [{} for _ in range(n_channels)] for _ in valid_labels
+    ]
 
     if img_format == "tiff_tiled":
-        # Tiled: use the shared process pool passed from the pipeline.
-        # nullcontext leaves the caller-owned executor open after this function returns.
-        exec_ctx = nullcontext()
+        groups = _channel_groups(n_channels, len(coords), n_jobs)
+        log.info(
+            "Intensity pass: %d chunks x %d channel group(s)", len(coords), len(groups)
+        )
         futures = [
-            executor.submit(
-                _intensity_worker_tiled,
-                mask_dirs,
-                img_path,
-                channel_idx,
-                rrs,
-                rre,
-                ccs,
-                cce,
-                builtin_props,
-                extra_prop_names,
-                channel_axis,
+            (
+                group,
+                executor.submit(
+                    _intensity_worker_tiled,
+                    mask_dirs,
+                    img_path,
+                    group,
+                    *chunk,
+                    *props,
+                    channel_axis,
+                ),
             )
-            for rrs, rre, ccs, cce in coords
+            for chunk in coords
+            for group in groups
         ]
+        _consume(futures, valid_labels, accs, "intensity")
     else:
         # Non-tiled TIFF or HDF5: load full channel once, slice per chunk in threads.
-        full_channel = _load_full_channel(
-            img_path, img_format, hdf5_key, channel_idx, channel_axis
-        )
-        exec_ctx = ThreadPoolExecutor(max_workers=n_jobs)
-        futures = [
-            exec_ctx.submit(
-                _intensity_worker_nontiled,
-                mask_dirs,
-                full_channel,
-                rrs,
-                rre,
-                ccs,
-                cce,
-                builtin_props,
-                extra_prop_names,
+        for ch, name in enumerate(channel_names):
+            log.info("Channel %d/%d: %s", ch + 1, n_channels, name)
+            full_channel = _load_full_channel(
+                img_path, img_format, hdf5_key, ch, channel_axis
             )
-            for rrs, rre, ccs, cce in coords
-        ]
-
-    with exec_ctx:
-        with logging_redirect_tqdm():
-            # Submission order — see morphology_pass.
-            for future in tqdm.tqdm(
-                futures,
-                desc=f"  {channel_name}",
-                leave=False,
-                disable=not sys.stderr.isatty(),
-            ):
-                for m, chunk_result in enumerate(future.result()):
-                    _accumulate(chunk_result, valid_labels[m], best_area[m], accs[m])
+            with ThreadPoolExecutor(max_workers=n_jobs) as pool:
+                futures = [
+                    (
+                        (ch,),
+                        pool.submit(
+                            _intensity_worker_nontiled,
+                            mask_dirs,
+                            full_channel,
+                            *chunk,
+                            *props,
+                        ),
+                    )
+                    for chunk in coords
+                ]
+                _consume(futures, valid_labels, accs, f"  {name}")
 
     # intensity_mean goes under the bare channel name.
     return [
         {
-            (channel_name if key == "intensity_mean" else f"{channel_name}_{key}"): acc
-            for key, acc in mask_accs.items()
+            (name if key == "intensity_mean" else f"{name}_{key}"): acc
+            for name, channel_accs in zip(channel_names, mask_accs)
+            for key, acc in channel_accs.items()
         }
         for mask_accs in accs
     ]
 
 
-def _accumulate(
-    chunk_result: dict,
-    valid_labels: np.ndarray,
-    best_area: np.ndarray,
-    accs: dict[str, np.ndarray],
+def _consume(
+    futures: list,
+    valid_labels: list[np.ndarray],
+    accs: list[list[dict[str, np.ndarray]]],
+    desc: str,
 ) -> None:
-    """Keep each cell's values from the chunk where its area is largest."""
-    if len(chunk_result["label"]) == 0:
-        return
-    # Same mask as the morphology pass, so every label is present.
-    idx = np.searchsorted(valid_labels, chunk_result["label"])
-    areas = chunk_result["area"]
-    better = areas > best_area[idx]
-    win = idx[better]
-    if len(win) == 0:
-        return
-
-    best_area[win] = areas[better]
-    for key, values in chunk_result.items():
-        if key in ("label", "area"):
-            continue
-        if key not in accs:
-            accs[key] = np.full(len(valid_labels), np.nan, dtype=np.float64)
-        accs[key][win] = values[better]
+    """
+    Fold (channel group, future) results into ``accs``, keeping each cell's
+    values from the chunk where its area is largest. All channels of a task
+    share one mask chunk, so they share one winner decision.
+    """
+    # Largest area seen so far, per (mask, channel group).
+    best_area: dict[tuple, np.ndarray] = {}
+    with logging_redirect_tqdm():
+        # Submission order — see morphology_pass.
+        for group, future in tqdm.tqdm(
+            futures, desc=desc, leave=False, disable=not sys.stderr.isatty()
+        ):
+            per_channel = future.result()
+            for m, labels in enumerate(valid_labels):
+                first = per_channel[0][m]
+                if len(first["label"]) == 0:
+                    continue
+                # Same mask as the morphology pass, so every label is present.
+                idx = np.searchsorted(labels, first["label"])
+                areas = first["area"]
+                best = best_area.setdefault(
+                    (m, group), np.zeros(len(labels), dtype=np.int64)
+                )
+                better = areas > best[idx]
+                win = idx[better]
+                if len(win) == 0:
+                    continue
+                best[win] = areas[better]
+                for ch, per_mask in zip(group, per_channel):
+                    channel_accs = accs[m][ch]
+                    for key, values in per_mask[m].items():
+                        if key in ("label", "area"):
+                            continue
+                        if key not in channel_accs:
+                            channel_accs[key] = np.full(
+                                len(labels), np.nan, dtype=np.float64
+                            )
+                        channel_accs[key][win] = values[better]
 
 
 def _load_full_channel(
