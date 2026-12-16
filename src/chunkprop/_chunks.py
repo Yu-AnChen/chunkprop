@@ -2,6 +2,7 @@
 Chunk coordinate computation, overlap estimation, and mask zarr conversion.
 """
 
+import functools
 import pathlib
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -41,6 +42,42 @@ def compute_chunk_size(tile_size: int | None, user_override: int | None = None) 
 
     n_tiles = max(1, round(_TARGET_CHUNK / tile_size))
     return n_tiles * tile_size
+
+
+def mask_reads_in_place(mask_path: str, chunk_size: int) -> bool:
+    """
+    True when a mask TIFF can be read chunk by chunk without converting it:
+    tiled, with tiles no larger than a chunk, so a chunk read decodes only
+    the tiles it covers. Strip or untiled masks would decode whole
+    full-width strips per chunk, so those are converted with mask_to_zarr.
+    """
+    with tifffile.TiffFile(mask_path) as tf:
+        page = tf.series[0].levels[0].pages[0]
+        return (
+            bool(page.is_tiled) and max(page.tilelength, page.tilewidth) <= chunk_size
+        )
+
+
+@functools.lru_cache(maxsize=None)
+def _open_mask_tiff(mask_path: str) -> zarr.Array:
+    """Open a mask TIFF's level 0 once per process (headers are parsed once)."""
+    return zarr.open(tifffile.imread(mask_path, aszarr=True, level=0), mode="r")
+
+
+def read_mask_chunk(
+    mask_src: str, rrs: int, rre: int, ccs: int, cce: int
+) -> np.ndarray:
+    """
+    Read a mask window from either a converted zarr store (a directory) or a
+    tiled mask TIFF read in place. Non-integer masks become int32, as in
+    mask_to_zarr.
+    """
+    if pathlib.Path(mask_src).is_dir():
+        z = zarr.open_array(pathlib.Path(mask_src), mode="r")
+    else:
+        z = _open_mask_tiff(mask_src)
+    chunk = np.asarray(z[rrs:rre, ccs:cce])
+    return chunk if np.issubdtype(chunk.dtype, np.integer) else chunk.astype(np.int32)
 
 
 def mask_to_zarr(mask_path: str, chunk_size: int, store_path: str) -> None:
@@ -167,16 +204,12 @@ def _edge_distances(mask_chunk: np.ndarray) -> np.ndarray:
     return distances
 
 
-def _edge_worker(
-    mask_zarr_dir: str, rrs: int, rre: int, ccs: int, cce: int
-) -> np.ndarray:
-    z = zarr.open_array(pathlib.Path(mask_zarr_dir), mode="r")
-    chunk = np.asarray(z[rrs:rre, ccs:cce])
-    return _edge_distances(chunk)
+def _edge_worker(mask_src: str, rrs: int, rre: int, ccs: int, cce: int) -> np.ndarray:
+    return _edge_distances(read_mask_chunk(mask_src, rrs, rre, ccs, cce))
 
 
 def compute_overlap(
-    mask_zarr_dir: str,
+    mask_src: str,
     shape: tuple[int, int],
     chunk_size: int,
     n_jobs: int,
@@ -205,7 +238,7 @@ def compute_overlap(
     max_dist = 0
     with ThreadPoolExecutor(max_workers=n_jobs) as executor:
         futures = [
-            executor.submit(_edge_worker, mask_zarr_dir, rrs, rre, ccs, cce)
+            executor.submit(_edge_worker, mask_src, rrs, rre, ccs, cce)
             for rrs, rre, ccs, cce in coords
         ]
         with logging_redirect_tqdm():

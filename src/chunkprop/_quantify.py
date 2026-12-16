@@ -39,7 +39,7 @@ import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
 import zarr
 
-from ._chunks import iter_chunk_coords, regionprops_table
+from ._chunks import iter_chunk_coords, read_mask_chunk, regionprops_table
 from ._props import EXTRA_PROPS, MORPHOLOGY_PROPS, NAME_MAP, TAIL_COLS
 
 log = logging.getLogger(__name__)
@@ -71,15 +71,14 @@ def _to_global(table: dict, rrs: int, ccs: int) -> dict:
 
 
 def _morph_worker(
-    mask_zarr_dir: str,
+    mask_src: str,
     rrs: int,
     rre: int,
     ccs: int,
     cce: int,
     props: tuple[str, ...],
 ) -> dict:
-    z = zarr.open_array(mask_zarr_dir, mode="r")
-    chunk = np.asarray(z[rrs:rre, ccs:cce])
+    chunk = read_mask_chunk(mask_src, rrs, rre, ccs, cce)
     result = regionprops_table(chunk, properties=props)
     return _to_global(result, rrs, ccs)
 
@@ -95,12 +94,9 @@ def _open_image(img_path: str) -> zarr.Array:
 
 
 def _read_masks(
-    mask_zarr_dirs: tuple[str, ...], rrs: int, rre: int, ccs: int, cce: int
+    mask_srcs: tuple[str, ...], rrs: int, rre: int, ccs: int, cce: int
 ) -> list[np.ndarray]:
-    return [
-        np.asarray(zarr.open_array(d, mode="r")[rrs:rre, ccs:cce])
-        for d in mask_zarr_dirs
-    ]
+    return [read_mask_chunk(src, rrs, rre, ccs, cce) for src in mask_srcs]
 
 
 def _quantify_masks(
@@ -148,7 +144,7 @@ def _read_channel(
 
 
 def _mean_worker_tiled(
-    mask_zarr_dirs: tuple[str, ...],
+    mask_srcs: tuple[str, ...],
     img_path: str,
     channel_idxs: tuple[int, ...],
     rrs: int,
@@ -164,7 +160,7 @@ def _mean_worker_tiled(
     """
     per_mask = []  # (bins, n_bins, selected bins) per mask
     results = []
-    for chunk_mask in _read_masks(mask_zarr_dirs, rrs, rre, ccs, cce):
+    for chunk_mask in _read_masks(mask_srcs, rrs, rre, ccs, cce):
         flat = chunk_mask.ravel()
         if flat.size and flat.max() > flat.size:
             # Huge label IDs: bin by position among this chunk's labels.
@@ -192,7 +188,7 @@ def _mean_worker_tiled(
 
 
 def _intensity_worker_tiled(
-    mask_zarr_dirs: tuple[str, ...],
+    mask_srcs: tuple[str, ...],
     img_path: str,
     channel_idxs: tuple[int, ...],
     rrs: int,
@@ -208,7 +204,7 @@ def _intensity_worker_tiled(
     and reused for every channel; only one channel chunk is held at a time.
     Returns ``results[channel][mask]``.
     """
-    chunk_masks = _read_masks(mask_zarr_dirs, rrs, rre, ccs, cce)
+    chunk_masks = _read_masks(mask_srcs, rrs, rre, ccs, cce)
     results = []
     for channel_idx in channel_idxs:
         chunk_img = _read_channel(
@@ -223,7 +219,7 @@ def _intensity_worker_tiled(
 
 
 def _intensity_worker_nontiled(
-    mask_zarr_dirs: tuple[str, ...],
+    mask_srcs: tuple[str, ...],
     full_channel: np.ndarray,
     rrs: int,
     rre: int,
@@ -233,7 +229,7 @@ def _intensity_worker_nontiled(
     extra_prop_names: tuple[str, ...],
 ) -> list[list[dict]]:
     """Used for non-tiled TIFFs and HDF5 (full channel already in RAM)."""
-    chunk_masks = _read_masks(mask_zarr_dirs, rrs, rre, ccs, cce)
+    chunk_masks = _read_masks(mask_srcs, rrs, rre, ccs, cce)
     chunk_img = full_channel[rrs:rre, ccs:cce]
     return [
         _quantify_masks(
@@ -248,7 +244,7 @@ def _intensity_worker_nontiled(
 
 
 def morphology_tasks(
-    mask_zarr_dir: str,
+    mask_src: str,
     shape: tuple[int, int],
     chunk_size: int,
     overlap: int,
@@ -259,7 +255,7 @@ def morphology_tasks(
     if extra_mask_props:
         props = list(dict.fromkeys(props + extra_mask_props))  # dedup, preserve order
     return [
-        (_morph_worker, mask_zarr_dir, rrs, rre, ccs, cce, tuple(props))
+        (_morph_worker, mask_src, rrs, rre, ccs, cce, tuple(props))
         for rrs, rre, ccs, cce in iter_chunk_coords(shape, chunk_size, overlap)
     ]
 
@@ -337,7 +333,7 @@ def _channel_groups(
 
 
 def intensity_pass(
-    mask_zarr_dirs: list[str],
+    mask_srcs: list[str],
     img_path: str,
     img_format: str,
     hdf5_key: str | None,
@@ -376,7 +372,7 @@ def intensity_pass(
     )
     extra_prop_names = tuple(p for p in _props if p in EXTRA_PROPS)
     props = (builtin_props, extra_prop_names)
-    mask_dirs = tuple(mask_zarr_dirs)
+    mask_dirs = tuple(mask_srcs)
     coords = list(iter_chunk_coords(shape, chunk_size, overlap))
     n_channels = len(channel_names)
 
@@ -445,7 +441,7 @@ def intensity_pass(
 
 
 def mean_tasks(
-    mask_zarr_dirs: list[str],
+    mask_srcs: list[str],
     img_path: str,
     shape: tuple[int, int],
     n_channels: int,
@@ -465,7 +461,7 @@ def mean_tasks(
         len(coords),
         len(groups),
     )
-    mask_dirs = tuple(mask_zarr_dirs)
+    mask_dirs = tuple(mask_srcs)
     return [
         (_mean_worker_tiled, mask_dirs, img_path, group, *chunk, channel_axis)
         for chunk in coords
