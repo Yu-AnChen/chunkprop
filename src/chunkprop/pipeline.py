@@ -10,7 +10,12 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-from ._chunks import compute_chunk_size, compute_overlap, mask_to_zarr
+from ._chunks import (
+    compute_chunk_size,
+    compute_overlap,
+    mask_reads_in_place,
+    mask_to_zarr,
+)
 from ._io import get_img_metadata, load_marker_csv, validate_masks, write_table
 from ._props import (
     INTENSITY_PROPS_ALLOWED,
@@ -120,21 +125,25 @@ class Pipeline:
 
     def run(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            # Convert every mask first so one image pass can serve them all.
-            mask_zarr_dirs = []
+            # Prepare every mask first so one image pass can serve them all:
+            # tiled masks are read in place, others converted to zarr.
+            mask_srcs = []
             overlaps = []
             for i, mask_path in enumerate(self.mask_paths):
-                log.info(
-                    "Converting mask to zarr store: %s", os.path.basename(mask_path)
-                )
-                mask_zarr_dir = os.path.join(tmp_dir, f"mask{i}.zarr")
-                mask_to_zarr(mask_path, self._chunk_size, mask_zarr_dir)
+                name = os.path.basename(mask_path)
+                if mask_reads_in_place(mask_path, self._chunk_size):
+                    log.info("Reading tiled mask in place: %s", name)
+                    mask_src = mask_path
+                else:
+                    log.info("Converting mask to zarr store: %s", name)
+                    mask_src = os.path.join(tmp_dir, f"mask{i}.zarr")
+                    mask_to_zarr(mask_path, self._chunk_size, mask_src)
                 overlaps.append(
                     compute_overlap(
-                        mask_zarr_dir, self._mask_shape, self._chunk_size, self.n_jobs
+                        mask_src, self._mask_shape, self._chunk_size, self.n_jobs
                     )
                 )
-                mask_zarr_dirs.append(mask_zarr_dir)
+                mask_srcs.append(mask_src)
 
             # All masks share the same chunk windows, so use the largest
             # overlap: extra context never changes a whole cell's result. The
@@ -154,11 +163,11 @@ class Pipeline:
                     morphology_tasks(
                         d, self._mask_shape, self._chunk_size, overlap, self.mask_props
                     )
-                    for d in mask_zarr_dirs
+                    for d in mask_srcs
                 ]
                 m_tasks = (
                     mean_tasks(
-                        mask_zarr_dirs,
+                        mask_srcs,
                         self.img_path,
                         self._mask_shape,
                         len(self._channel_names),
@@ -203,7 +212,7 @@ class Pipeline:
                     )
                 else:
                     channel_arrays = intensity_pass(
-                        mask_zarr_dirs=mask_zarr_dirs,
+                        mask_srcs=mask_srcs,
                         img_path=self.img_path,
                         img_format=self._img_mode,
                         hdf5_key=self._img_meta["hdf5_key"],

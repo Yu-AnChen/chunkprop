@@ -8,6 +8,7 @@ Creates a small tiled OME-TIFF image + mask, runs the pipeline, and checks:
   - Intensity and morphology values are sensible
 """
 
+import logging
 import pathlib
 
 import numpy as np
@@ -219,6 +220,48 @@ def test_multi_chunk_matches_whole_image(tmp_path):
         np.testing.assert_allclose(
             df[f"CH1_centroid_weighted-{i}"], ref[f"centroid_weighted-{i}"], atol=1e-3
         )
+
+
+@pytest.mark.parametrize(
+    "mask_options, in_place",
+    [
+        ({"tile": (64, 64), "compression": "zlib"}, True),
+        ({"compression": "zlib"}, False),  # strips: converted to zarr
+        ({"tile": (128, 128)}, False),  # tiles larger than a chunk: converted
+    ],
+)
+def test_mask_read_in_place_or_converted(tmp_path, caplog, mask_options, in_place):
+    """Masks read in place and masks converted to zarr give the same results."""
+    mask_path, img_path, markers, _, n_cells = make_synthetic_data(
+        tmp_path, n_cells=200, n_channels=2, tile_size=64
+    )
+    mask = tifffile.imread(mask_path)
+    mask[300:400, 495:505] = n_cells + 1  # spans several 64-px chunks
+    tifffile.imwrite(mask_path, mask, **mask_options)
+    img = np.random.default_rng(0).integers(1, 1000, (2, 512, 512), dtype=np.uint16)
+    tifffile.imwrite(img_path, img, tile=(64, 64), compression="zlib")
+
+    out = str(tmp_path / "output")
+    with caplog.at_level(logging.INFO, logger="chunkprop"):
+        chunkprop.ExtractSingleCells(
+            masks=[mask_path],
+            image=img_path,
+            channel_names=markers,
+            output=out,
+            n_jobs=2,
+            chunk_size=64,
+        )
+    assert ("Reading tiled mask in place" in caplog.text) == in_place
+    df = pd.read_csv(list(pathlib.Path(out).glob("*.csv"))[0]).set_index("CellID")
+
+    ref = pd.DataFrame(
+        skimage.measure.regionprops_table(
+            mask, img[1], properties=("label", "area", "intensity_mean")
+        )
+    ).set_index("label")
+    assert len(df) == len(ref) == n_cells + 1
+    np.testing.assert_array_equal(df["Area"], ref["area"])
+    np.testing.assert_allclose(df["CH1"], ref["intensity_mean"], atol=1e-3)
 
 
 @pytest.mark.parametrize("tasks_per_worker", [8, 64])  # 1 and 2 channel groups
