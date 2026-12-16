@@ -18,7 +18,14 @@ from ._props import (
     apply_precision,
     validate_props,
 )
-from ._quantify import build_output, intensity_pass, morphology_pass
+from ._quantify import (
+    build_output,
+    collect_means,
+    collect_morphology,
+    intensity_pass,
+    mean_tasks,
+    morphology_tasks,
+)
 
 log = logging.getLogger(__name__)
 
@@ -138,17 +145,43 @@ class Pipeline:
 
             # Single process pool shared across morphology + all intensity passes
             # to avoid per-channel process spawn overhead.
+            # Default output on a tiled image: sum-based mean, which needs no
+            # morphology results and can run alongside it.
+            sum_mean = not self.intensity_props and self._img_mode == "tiff_tiled"
+
             with ProcessPoolExecutor(max_workers=self.n_jobs) as executor:
-                morph_dfs = []
-                for mask_path, mask_zarr_dir in zip(self.mask_paths, mask_zarr_dirs):
-                    morph_df = morphology_pass(
-                        mask_zarr_dir,
-                        self._mask_shape,
-                        self._chunk_size,
-                        overlap,
-                        self.mask_props,
-                        executor,
+                morph_tasks = [
+                    morphology_tasks(
+                        d, self._mask_shape, self._chunk_size, overlap, self.mask_props
                     )
+                    for d in mask_zarr_dirs
+                ]
+                m_tasks = (
+                    mean_tasks(
+                        mask_zarr_dirs,
+                        self.img_path,
+                        self._mask_shape,
+                        len(self._channel_names),
+                        self._chunk_size,
+                        self.n_jobs,
+                        self._img_meta["channel_axis"],
+                    )
+                    if sum_mean
+                    else []
+                )
+                # Interleave submissions: mean tasks mostly wait on image reads
+                # (network-bound on a share) while morphology tasks are
+                # CPU-bound on the local mask store, so running them side by
+                # side hides most of the morphology time.
+                morph_futs, mean_futs = _submit_interleaved(
+                    executor, [t for ts in morph_tasks for t in ts], m_tasks
+                )
+
+                morph_dfs = []
+                start = 0
+                for mask_path, ts in zip(self.mask_paths, morph_tasks):
+                    morph_df = collect_morphology(morph_futs[start : start + len(ts)])
+                    start += len(ts)
                     log.info(
                         "%s: %d cells (max label: %d)",
                         os.path.basename(mask_path),
@@ -160,22 +193,30 @@ class Pipeline:
                     df["CellID"].to_numpy(dtype=np.int64) for df in morph_dfs
                 ]
 
-                channel_arrays = intensity_pass(
-                    mask_zarr_dirs=mask_zarr_dirs,
-                    img_path=self.img_path,
-                    img_format=self._img_mode,
-                    hdf5_key=self._img_meta["hdf5_key"],
-                    shape=self._mask_shape,
-                    channel_names=self._channel_names,
-                    chunk_size=self._chunk_size,
-                    overlap=overlap,
-                    valid_labels=valid_labels,
-                    intensity_props=self.intensity_props,
-                    executor=executor,
-                    n_jobs=self.n_jobs,
-                    channel_axis=self._img_meta["channel_axis"],
-                    areas=[df["Area"].to_numpy() for df in morph_dfs],
-                )
+                if sum_mean:
+                    channel_arrays = collect_means(
+                        m_tasks,
+                        mean_futs,
+                        self._channel_names,
+                        valid_labels,
+                        [df["Area"].to_numpy() for df in morph_dfs],
+                    )
+                else:
+                    channel_arrays = intensity_pass(
+                        mask_zarr_dirs=mask_zarr_dirs,
+                        img_path=self.img_path,
+                        img_format=self._img_mode,
+                        hdf5_key=self._img_meta["hdf5_key"],
+                        shape=self._mask_shape,
+                        channel_names=self._channel_names,
+                        chunk_size=self._chunk_size,
+                        overlap=overlap,
+                        valid_labels=valid_labels,
+                        intensity_props=self.intensity_props,
+                        executor=executor,
+                        n_jobs=self.n_jobs,
+                        channel_axis=self._img_meta["channel_axis"],
+                    )
 
         for mask_path, morph_df, arrays in zip(
             self.mask_paths, morph_dfs, channel_arrays
@@ -190,3 +231,17 @@ class Pipeline:
                 self.output_format,
             )
             log.info("Written: %s", out_path)
+
+
+def _submit_interleaved(executor, a: list[tuple], b: list[tuple]):
+    """
+    Submit two task lists spread evenly through each other (by fractional
+    position, so a list twice as long gets two tasks per task of the other);
+    return their futures as two lists, each in its own order.
+    """
+    tagged = [((i + 0.5) / len(a), 0, t) for i, t in enumerate(a)]
+    tagged += [((i + 0.5) / len(b), 1, t) for i, t in enumerate(b)]
+    futures = ([], [])
+    for _, which, task in sorted(tagged, key=lambda x: x[:2]):
+        futures[which].append(executor.submit(*task))
+    return futures
