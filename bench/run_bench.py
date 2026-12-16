@@ -4,7 +4,10 @@ Time mcquant and chunkprop on the same inputs.
 Each run is a subprocess; its whole process tree (chunkprop's workers
 included) is polled for peak resident memory and CPU time. Runs alternate
 order between repeats (A B / B A ...) so neither tool always gets the warmer
-file cache. One JSON line per run is appended to <out>/results.jsonl.
+file cache. Network bytes received are recorded too, to show whether the
+image really came over the share or from the OS cache. One JSON line per run
+is appended to <out>/results.jsonl; a per-poll timeline goes to
+<run_dir>/timeline.csv.
 
     pixi run -e bench python bench/run_bench.py --name LSP69044 \
         --image IMG --masks M1 M2 --markers CSV --out bench-results/LSP69044 \
@@ -34,11 +37,25 @@ def build_cmd(tool, n_jobs, a, out_dir):
             "--n-jobs", str(n_jobs)]  # fmt: skip
 
 
-def run_monitored(cmd, log_path):
-    """Run cmd; return (returncode, wall_s, cpu_s, peak_rss_bytes)."""
+def run_monitored(cmd, run_dir):
+    """
+    Run cmd; return (returncode, wall_s, cpu_s, peak_rss_bytes, read_bytes,
+    net_recv_bytes). Also writes run_dir/timeline.csv, one row per poll.
+
+    read_bytes is what the process tree asked the OS to read (cache hits
+    included); net_recv_bytes is what the machine received over the network
+    (machine-wide, so other traffic adds a little). On a network share,
+    net_recv / read shows how much was really fetched vs served from cache.
+    """
     cpu = {}  # (pid, create_time) -> last seen user+system seconds
+    reads = {}  # (pid, create_time) -> last seen read_bytes
     peak = 0
-    with open(log_path, "w") as log:
+    net0 = psutil.net_io_counters().bytes_recv
+    with (
+        open(run_dir / "stdout.log", "w") as log,
+        open(run_dir / "timeline.csv", "w") as tl,
+    ):
+        tl.write("time,elapsed_s,rss_gb,cpu_s,read_gb,net_recv_gb\n")
         t0 = time.perf_counter()
         proc = psutil.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
         while proc.poll() is None:
@@ -50,16 +67,23 @@ def run_monitored(cmd, log_path):
             for p in procs:
                 try:
                     with p.oneshot():
+                        key = (p.pid, p.create_time())
                         rss += p.memory_info().rss
                         t = p.cpu_times()
-                        cpu[(p.pid, p.create_time())] = t.user + t.system
+                        cpu[key] = t.user + t.system
+                        reads[key] = p.io_counters().read_bytes
                 except psutil.Error:
                     pass
             peak = max(peak, rss)
+            net = psutil.net_io_counters().bytes_recv - net0
+            tl.write(f"{datetime.datetime.now():%H:%M:%S.%f},{time.perf_counter() - t0:.1f},"
+                     f"{rss / 2**30:.3f},{sum(cpu.values()):.1f},"
+                     f"{sum(reads.values()) / 2**30:.3f},{net / 2**30:.3f}\n")  # fmt: skip
             time.sleep(POLL_S)
         proc.wait()  # the loop can exit via NoSuchProcess before poll() sees it
         wall = time.perf_counter() - t0
-    return proc.returncode, wall, sum(cpu.values()), peak
+    net = psutil.net_io_counters().bytes_recv - net0
+    return proc.returncode, wall, sum(cpu.values()), peak, sum(reads.values()), net
 
 
 def tool_versions():
@@ -102,15 +126,18 @@ def main():
             cmd = build_cmd(tool, n_jobs, a, run_dir)
             started = datetime.datetime.now().isoformat(timespec="seconds")
             print(f"[{started}] {run_id} ...", flush=True)
-            rc, wall, cpu_s, peak = run_monitored(cmd, run_dir / "stdout.log")
+            rc, wall, cpu_s, peak, read_b, net_b = run_monitored(cmd, run_dir)
             rec = {"name": a.name, "run_id": run_id, "tool": tool, "n_jobs": n_jobs,
                    "rep": rep, "started": started, "returncode": rc,
                    "wall_s": round(wall, 1), "cpu_s": round(cpu_s, 1),
-                   "peak_rss_gb": round(peak / 2**30, 2), "cmd": cmd, **env}  # fmt: skip
+                   "peak_rss_gb": round(peak / 2**30, 2),
+                   "read_gb": round(read_b / 2**30, 2),
+                   "net_recv_gb": round(net_b / 2**30, 2), "cmd": cmd, **env}  # fmt: skip
             with open(out / "results.jsonl", "a") as f:
                 f.write(json.dumps(rec) + "\n")
             print(f"    rc={rc} wall={wall:.0f}s cpu={cpu_s:.0f}s "
-                  f"peak={peak / 2**30:.1f} GB", flush=True)  # fmt: skip
+                  f"peak={peak / 2**30:.1f} GB read={read_b / 2**30:.1f} GB "
+                  f"net={net_b / 2**30:.1f} GB", flush=True)  # fmt: skip
 
 
 if __name__ == "__main__":
