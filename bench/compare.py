@@ -48,7 +48,7 @@ def main(results_dir: str) -> int:
         sys.exit(f"no mcquant run in {root}")
     ref_dir = ref_dirs[0]
     failed = False
-    for ref_csv in sorted(ref_dir.glob("*.csv")):
+    for ref_csv in sorted(p for p in ref_dir.glob("*.csv") if p.name != "timeline.csv"):
         ref = pd.read_csv(ref_csv)
         print(f"{ref_csv.name}: {len(ref)} cells, {ref.shape[1]} columns (mcquant)")
         for run_dir in sorted(root.glob("chunkprop-*")):
