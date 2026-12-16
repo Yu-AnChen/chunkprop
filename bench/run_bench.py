@@ -40,22 +40,26 @@ def build_cmd(tool, n_jobs, a, out_dir):
 def run_monitored(cmd, run_dir):
     """
     Run cmd; return (returncode, wall_s, cpu_s, peak_rss_bytes, read_bytes,
-    net_recv_bytes). Also writes run_dir/timeline.csv, one row per poll.
+    net_recv_bytes, disk_read_bytes). Also writes run_dir/timeline.csv, one
+    row per poll.
 
     read_bytes is what the process tree asked the OS to read (cache hits
     included); net_recv_bytes is what the machine received over the network
-    (machine-wide, so other traffic adds a little). On a network share,
-    net_recv / read shows how much was really fetched vs served from cache.
+    and disk_read_bytes what it read from its physical disks (both
+    machine-wide, so other activity adds a little). net_recv / read (share)
+    or disk_read / read (local disk) shows how much was really fetched vs
+    served from the file system cache.
     """
     cpu = {}  # (pid, create_time) -> last seen user+system seconds
     reads = {}  # (pid, create_time) -> last seen read_bytes
     peak = 0
     net0 = psutil.net_io_counters().bytes_recv
+    disk0 = _disk_read_bytes()
     with (
         open(run_dir / "stdout.log", "w") as log,
         open(run_dir / "timeline.csv", "w") as tl,
     ):
-        tl.write("time,elapsed_s,rss_gb,cpu_s,read_gb,net_recv_gb\n")
+        tl.write("time,elapsed_s,rss_gb,cpu_s,read_gb,net_recv_gb,disk_read_gb\n")
         t0 = time.perf_counter()
         proc = psutil.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
         while proc.poll() is None:
@@ -76,14 +80,21 @@ def run_monitored(cmd, run_dir):
                     pass
             peak = max(peak, rss)
             net = psutil.net_io_counters().bytes_recv - net0
+            disk = _disk_read_bytes() - disk0
             tl.write(f"{datetime.datetime.now():%H:%M:%S.%f},{time.perf_counter() - t0:.1f},"
                      f"{rss / 2**30:.3f},{sum(cpu.values()):.1f},"
-                     f"{sum(reads.values()) / 2**30:.3f},{net / 2**30:.3f}\n")  # fmt: skip
+                     f"{sum(reads.values()) / 2**30:.3f},{net / 2**30:.3f},{disk / 2**30:.3f}\n")  # fmt: skip
             time.sleep(POLL_S)
         proc.wait()  # the loop can exit via NoSuchProcess before poll() sees it
         wall = time.perf_counter() - t0
     net = psutil.net_io_counters().bytes_recv - net0
-    return proc.returncode, wall, sum(cpu.values()), peak, sum(reads.values()), net
+    disk = _disk_read_bytes() - disk0
+    return (proc.returncode, wall, sum(cpu.values()), peak, sum(reads.values()),
+            net, disk)  # fmt: skip
+
+
+def _disk_read_bytes():
+    return sum(d.read_bytes for d in psutil.disk_io_counters(perdisk=True).values())
 
 
 def tool_versions():
@@ -126,18 +137,19 @@ def main():
             cmd = build_cmd(tool, n_jobs, a, run_dir)
             started = datetime.datetime.now().isoformat(timespec="seconds")
             print(f"[{started}] {run_id} ...", flush=True)
-            rc, wall, cpu_s, peak, read_b, net_b = run_monitored(cmd, run_dir)
+            rc, wall, cpu_s, peak, read_b, net_b, disk_b = run_monitored(cmd, run_dir)
             rec = {"name": a.name, "run_id": run_id, "tool": tool, "n_jobs": n_jobs,
                    "rep": rep, "started": started, "returncode": rc,
                    "wall_s": round(wall, 1), "cpu_s": round(cpu_s, 1),
                    "peak_rss_gb": round(peak / 2**30, 2),
                    "read_gb": round(read_b / 2**30, 2),
-                   "net_recv_gb": round(net_b / 2**30, 2), "cmd": cmd, **env}  # fmt: skip
+                   "net_recv_gb": round(net_b / 2**30, 2),
+                   "disk_read_gb": round(disk_b / 2**30, 2), "cmd": cmd, **env}  # fmt: skip
             with open(out / "results.jsonl", "a") as f:
                 f.write(json.dumps(rec) + "\n")
             print(f"    rc={rc} wall={wall:.0f}s cpu={cpu_s:.0f}s "
                   f"peak={peak / 2**30:.1f} GB read={read_b / 2**30:.1f} GB "
-                  f"net={net_b / 2**30:.1f} GB", flush=True)  # fmt: skip
+                  f"net={net_b / 2**30:.1f} GB disk={disk_b / 2**30:.1f} GB", flush=True)  # fmt: skip
 
 
 if __name__ == "__main__":
