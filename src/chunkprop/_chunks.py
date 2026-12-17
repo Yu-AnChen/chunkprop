@@ -2,9 +2,9 @@
 Chunk coordinate computation, overlap estimation, and mask zarr conversion.
 """
 
-import functools
 import pathlib
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Iterator
 import warnings
@@ -58,10 +58,30 @@ def mask_reads_in_place(mask_path: str, chunk_size: int) -> bool:
         )
 
 
-@functools.lru_cache(maxsize=None)
+# Mask TIFFs read in place, opened once per process: path -> (store, array).
+_mask_tiffs: dict[str, tuple] = {}
+_mask_tiffs_lock = threading.Lock()
+
+
 def _open_mask_tiff(mask_path: str) -> zarr.Array:
     """Open a mask TIFF's level 0 once per process (headers are parsed once)."""
-    return zarr.open(tifffile.imread(mask_path, aszarr=True, level=0), mode="r")
+    with _mask_tiffs_lock:
+        if mask_path not in _mask_tiffs:
+            store = tifffile.imread(mask_path, aszarr=True, level=0)
+            _mask_tiffs[mask_path] = (store, zarr.open(store, mode="r"))
+        return _mask_tiffs[mask_path][1]
+
+
+def close_mask_tiffs() -> None:
+    """
+    Close this process's open mask TIFFs. The pipeline calls it when a run
+    ends, so the files are released and a later run in the same session
+    re-reads a mask rewritten at the same path.
+    """
+    with _mask_tiffs_lock:
+        for store, _ in _mask_tiffs.values():
+            store.close()
+        _mask_tiffs.clear()
 
 
 def read_mask_chunk(
