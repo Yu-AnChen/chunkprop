@@ -418,7 +418,9 @@ def test_mask_files_released_after_run(tmp_path):
     read by threads in this process).
     """
     mask_path, img_path, markers, _, n_cells = make_synthetic_data(
-        tmp_path, n_channels=1, tile_size=64  # mask tiles fit a chunk: in place
+        tmp_path,
+        n_channels=1,
+        tile_size=64,  # mask tiles fit a chunk: in place
     )
     img = tifffile.imread(img_path)
     tifffile.imwrite(img_path, img)  # strips: non-tiled intensity path
@@ -443,6 +445,47 @@ def test_mask_files_released_after_run(tmp_path):
 
     np.testing.assert_array_equal(second["CellID"], first["CellID"] + 1000)
     np.testing.assert_allclose(second["CH0"], first["CH0"])
+
+
+@pytest.mark.parametrize("case", ["oversized", "repeated_label"])
+def test_split_cell_default_mean(tmp_path, case):
+    """
+    Default props (sum-based mean): a label split into pieces, by the overlap
+    cap or by reuse in separate places, warns instead of failing, and its mean
+    covers the whole label, as whole-image regionprops does.
+    """
+    mask_path, img_path, markers, _, _ = make_synthetic_data(tmp_path, n_channels=1)
+    mask = np.zeros((512, 512), dtype=np.int32)
+    if case == "oversized":
+        mask[100:105, :] = 1  # 512 px long; chunk windows are at most 160 px
+    else:
+        mask[10:20, 10:20] = 1
+        mask[400:415, 400:415] = 1  # same label, far away
+    mask[200:210, 200:210] = 2  # an ordinary cell
+    tifffile.imwrite(mask_path, mask, tile=(64, 64))
+    img = np.random.default_rng(0).integers(1, 1000, (1, 512, 512), dtype=np.uint16)
+    tifffile.imwrite(img_path, img, tile=(64, 64))
+    pd.DataFrame({"marker_name": ["CH0"]}).to_csv(markers, index=False)
+
+    out = tmp_path / "output"
+    with pytest.warns(UserWarning, match=r"1 cell\(s\) are split.*CellID 1\."):
+        chunkprop.ExtractSingleCells(
+            masks=[mask_path],
+            image=img_path,
+            channel_names=markers,
+            output=str(out),
+            n_jobs=2,
+            chunk_size=64,
+        )
+    df = pd.read_csv(next(out.glob("*.csv"))).set_index("CellID")
+    ref = pd.DataFrame(
+        skimage.measure.regionprops_table(
+            mask, img[0], properties=("label", "area", "intensity_mean")
+        )
+    ).set_index("label")
+    np.testing.assert_allclose(df["CH0"], ref["intensity_mean"], atol=1e-3)
+    assert df.loc[2, "Area"] == ref.loc[2, "area"]
+    assert df.loc[1, "Area"] < ref.loc[1, "area"]  # largest piece only
 
 
 def test_oversized_cell_consistent_across_passes(tmp_path):
