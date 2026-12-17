@@ -29,6 +29,7 @@ did not move the needle on peak RSS because the worker process memory footprint
 import functools
 import logging
 import sys
+import warnings
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 
 import h5py
@@ -575,9 +576,13 @@ def collect_means(
 ) -> list[dict[str, np.ndarray]]:
     """
     Mean intensity as (sum of pixel values) / (pixel count) from the futures
-    of ``mean_tasks``. Exact for cells of any size. The per-cell pixel count
-    must equal the morphology pass's Area; a mismatch means a labelling bug
-    and raises.
+    of ``mean_tasks``, over every pixel of each label.
+
+    The pixel count differs from the morphology pass's Area when a label is
+    split: a cell larger than the overlap cap, or one label used in separate
+    places. Morphology then describes the largest piece while the mean covers
+    the whole label (as whole-image regionprops / mcquant does); this warns
+    with the affected CellIDs.
     """
     counts = [np.zeros(len(v), dtype=np.int64) for v in valid_labels]
     sums = [np.zeros((len(channel_names), len(v))) for v in valid_labels]
@@ -597,10 +602,17 @@ def collect_means(
                     sums[m][ch, idx] += channel_sums
 
     for m, (c, a) in enumerate(zip(counts, areas)):
-        if not np.array_equal(c, a):
-            bad = int(np.sum(c != a))
-            raise RuntimeError(
-                f"Mask {m}: pixel counts disagree with Area for {bad} cells."
+        split = valid_labels[m][c != a]
+        if len(split):
+            shown = ", ".join(str(i) for i in split[:10])
+            more = f" and {len(split) - 10} more" if len(split) > 10 else ""
+            warnings.warn(
+                f"Mask {m}: {len(split)} cell(s) are split (larger than the chunk "
+                f"overlap, or one label used in separate places): CellID {shown}"
+                f"{more}. Their mean intensity covers every pixel of the label; "
+                "Area and other morphology describe the largest piece.",
+                UserWarning,
+                stacklevel=2,
             )
     return [
         {name: s[ch] / c for ch, name in enumerate(channel_names)}
