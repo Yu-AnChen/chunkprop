@@ -338,7 +338,7 @@ def test_extra_intensity_props(tmp_path):
 
 @pytest.mark.parametrize("label_offset", [0, 3_000_000_000])
 def test_value_only_props_match_regionprops(tmp_path, label_offset):
-    """Median, gini and sum (pixel-value-only props) match whole-image regionprops."""
+    """Pixel-value-only props (grouped path) match whole-image regionprops."""
     mask_path, img_path, markers, _, n_cells = make_synthetic_data(
         tmp_path, n_cells=200, n_channels=2, tile_size=64
     )
@@ -351,6 +351,7 @@ def test_value_only_props_match_regionprops(tmp_path, label_offset):
     tifffile.imwrite(img_path, img, tile=(64, 64), compression="zlib")
 
     out = str(tmp_path / "output")
+    builtins = ["intensity_std", "intensity_min", "intensity_max"]
     props = ["intensity_median", "gini_index", "intensity_sum"]
     chunkprop.ExtractSingleCells(
         masks=[mask_path],
@@ -359,7 +360,7 @@ def test_value_only_props_match_regionprops(tmp_path, label_offset):
         output=out,
         n_jobs=2,
         chunk_size=64,
-        intensity_props=props,
+        intensity_props=builtins + props,
     )
     df = pd.read_csv(list(pathlib.Path(out).glob("*.csv"))[0]).set_index("CellID")
     # Reference on the unshifted labels: skimage allocates per label value.
@@ -371,13 +372,13 @@ def test_value_only_props_match_regionprops(tmp_path, label_offset):
             skimage.measure.regionprops_table(
                 mask,
                 img[ch],
-                properties=("label", "intensity_mean"),
+                properties=("label", "intensity_mean", *builtins),
                 extra_properties=extra,
             )
         ).set_index("label")
         assert len(df) == len(ref) == n_cells + 1
         np.testing.assert_allclose(df[f"CH{ch}"], ref["intensity_mean"], atol=1e-3)
-        for p in props:
+        for p in builtins + props:
             np.testing.assert_allclose(df[f"CH{ch}_{p}"], ref[p], rtol=1e-6, atol=1e-3)
 
 
