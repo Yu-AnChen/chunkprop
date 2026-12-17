@@ -29,12 +29,15 @@ POLL_S = 0.5
 
 
 def build_cmd(tool, n_jobs, a, out_dir):
+    props = a.intensity_props or []
     if tool == "mcquant":
         return [shutil.which("mcquant"), "--masks", *a.masks, "--image", a.image,
-                "--output", str(out_dir), "--channel_names", a.markers]  # fmt: skip
+                "--output", str(out_dir), "--channel_names", a.markers,
+                *(["--intensity_props", *props] if props else [])]  # fmt: skip
     return [shutil.which("chunkprop"), "--mask", *a.masks, "--image", a.image,
             "--channel-names", a.markers, "--output", str(out_dir),
-            "--n-jobs", str(n_jobs)]  # fmt: skip
+            "--n-jobs", str(n_jobs),
+            *(["--intensity-props", *props] if props else [])]  # fmt: skip
 
 
 def run_monitored(cmd, run_dir):
@@ -119,6 +122,8 @@ def main():
     ap.add_argument("--runs", nargs="+", default=["mcquant", "chunkprop:4"],
                     help="mcquant and/or chunkprop:<n_jobs>")  # fmt: skip
     ap.add_argument("--repeats", type=int, default=1)
+    ap.add_argument("--intensity-props", nargs="+",
+                    help="extra intensity props, passed to both tools")  # fmt: skip
     a = ap.parse_args()
 
     out = pathlib.Path(a.out)
