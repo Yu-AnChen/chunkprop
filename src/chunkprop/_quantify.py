@@ -166,10 +166,6 @@ def _grouped_table(
     """
     order, labels, starts, counts = group
     table = {"label": labels, "area": counts.astype(np.float64)}
-    if labels.size == 0:
-        for key in [*builtin_props[2:], *(fn.__name__ for fn in extra_fns)]:
-            table[key] = np.empty(0)
-        return table
     values = chunk_img.ravel()[order]
     mean = np.add.reduceat(values, starts, dtype=np.float64) / counts
     for prop in builtin_props[2:]:  # after label, area
@@ -254,14 +250,12 @@ def _mean_worker_tiled(
     ccs: int,
     cce: int,
     channel_axis: int | None,
-    count_pixels: bool,
 ) -> tuple[tuple[int, ...], list[tuple]]:
     """
     Per-label pixel counts and per-channel intensity sums for one chunk (no
     overlap needed: sums from different chunks add up exactly).
     Returns ``(channel_idxs, per_mask)`` with, per mask,
-    ``(labels, counts or None, [sums per channel])``, label 0 dropped. Counts
-    are returned only if ``count_pixels`` (one channel group per chunk).
+    ``(labels, counts, [sums per channel])``, label 0 dropped.
     """
     per_mask = []  # (bins, n_bins, selected bins) per mask
     results = []
@@ -280,7 +274,7 @@ def _mean_worker_tiled(
             sel = sel[sel != 0]
             labels = sel
         per_mask.append((bins, len(counts), sel))
-        results.append((labels, counts[sel] if count_pixels else None, []))
+        results.append((labels, counts[sel], []))
 
     for channel_idx in channel_idxs:
         chunk_img = _read_channel(
@@ -490,7 +484,6 @@ def intensity_pass(
     # Only pixel-value props requested: measure from label-grouped pixels.
     grouped = _VALUE_ONLY_BUILTINS.issuperset(builtin_props)
     props = (builtin_props, extra_prop_names, grouped)
-    mask_dirs = tuple(mask_srcs)
     coords = list(iter_chunk_coords(shape, chunk_size, overlap))
     n_channels = len(channel_names)
 
@@ -515,7 +508,7 @@ def intensity_pass(
                 group,
                 executor.submit(
                     _intensity_worker_tiled,
-                    mask_dirs,
+                    mask_srcs,
                     img_path,
                     group,
                     *chunk,
@@ -540,7 +533,7 @@ def intensity_pass(
                         (ch,),
                         pool.submit(
                             _intensity_worker_nontiled,
-                            mask_dirs,
+                            mask_srcs,
                             full_channel,
                             *chunk,
                             *props,
@@ -582,19 +575,10 @@ def mean_tasks(
         len(coords),
         len(groups),
     )
-    mask_dirs = tuple(mask_srcs)
     return [
-        (
-            _mean_worker_tiled,
-            mask_dirs,
-            img_path,
-            group,
-            *chunk,
-            channel_axis,
-            g == 0,  # count each chunk's pixels in its first channel group only
-        )
+        (_mean_worker_tiled, mask_srcs, img_path, group, *chunk, channel_axis)
         for chunk in coords
-        for g, group in enumerate(groups)
+        for group in groups
     ]
 
 
@@ -623,7 +607,7 @@ def collect_means(
             group, per_mask = future.result()
             for m, (labels, chunk_counts, chunk_sums) in enumerate(per_mask):
                 idx = np.searchsorted(valid_labels[m], labels)
-                if chunk_counts is not None:
+                if group[0] == 0:  # count each chunk once, in its first group
                     counts[m][idx] += chunk_counts
                 for ch, channel_sums in zip(group, chunk_sums):
                     sums[m][ch, idx] += channel_sums

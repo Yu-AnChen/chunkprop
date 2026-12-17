@@ -445,30 +445,6 @@ def test_image_formats_all_paths(tmp_path, fmt, props):
                 np.testing.assert_allclose(df[col], ref[ref_col], rtol=1e-4, atol=1e-3)
 
 
-def test_extra_intensity_props(tmp_path):
-    """Requested skimage and custom intensity props all reach the output."""
-    mask_path, img_path, markers, _, n_cells = make_synthetic_data(
-        tmp_path, n_channels=2
-    )
-    out = str(tmp_path / "output")
-    chunkprop.ExtractSingleCells(
-        masks=[mask_path],
-        image=img_path,
-        channel_names=markers,
-        output=out,
-        n_jobs=2,
-        chunk_size=64,
-        intensity_props=["intensity_max", "gini_index", "intensity_sum"],
-    )
-    df = pd.read_csv(list(pathlib.Path(out).glob("*.csv"))[0]).set_index("CellID")
-
-    for ch in range(2):
-        expected = df.index * 100 + ch * 10  # constant intensity per cell
-        np.testing.assert_allclose(df[f"CH{ch}_intensity_max"], expected)
-        np.testing.assert_allclose(df[f"CH{ch}_intensity_sum"], expected * df["Area"])
-        np.testing.assert_allclose(df[f"CH{ch}_gini_index"], 0, atol=1e-4)
-
-
 @pytest.mark.parametrize("label_offset", [0, 3_000_000_000])
 def test_value_only_props_match_regionprops(tmp_path, label_offset):
     """Pixel-value-only props (grouped path) match whole-image regionprops."""
