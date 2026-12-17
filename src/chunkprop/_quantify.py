@@ -103,7 +103,16 @@ def _read_masks(
 # the pixels are. With only these (plus EXTRA_PROPS, which use just
 # intensity[mask]) a chunk is measured from label-grouped pixels instead of
 # regionprops, whose per-cell region objects cost more than the stats.
-_VALUE_ONLY_BUILTINS = ("label", "area", "intensity_mean")
+_VALUE_ONLY_BUILTINS = frozenset(
+    [
+        "label",
+        "area",
+        "intensity_mean",
+        "intensity_std",
+        "intensity_min",
+        "intensity_max",
+    ]
+)
 
 
 def _group_pixels(
@@ -129,17 +138,31 @@ def _group_pixels(
 def _grouped_table(
     group: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
     chunk_img: np.ndarray,
+    builtin_props: tuple[str, ...],
     extra_fns: tuple,
 ) -> dict:
-    """regionprops_table-like output for value-only props from grouped pixels."""
+    """
+    regionprops_table-like output for value-only props from grouped pixels,
+    keys in the same order regionprops_table would give them.
+    """
     order, labels, starts, counts = group
-    values = chunk_img.ravel()[order]
     table = {"label": labels, "area": counts.astype(np.float64)}
-    table["intensity_mean"] = (
-        np.add.reduceat(values, starts, dtype=np.float64) / counts
-        if labels.size
-        else np.empty(0)
-    )
+    if labels.size == 0:
+        for key in [*builtin_props[2:], *(fn.__name__ for fn in extra_fns)]:
+            table[key] = np.empty(0)
+        return table
+    values = chunk_img.ravel()[order]
+    mean = np.add.reduceat(values, starts, dtype=np.float64) / counts
+    for prop in builtin_props[2:]:  # after label, area
+        if prop == "intensity_mean":
+            table[prop] = mean
+        elif prop == "intensity_std":  # population std, as np.std / skimage
+            dev = values - np.repeat(mean, counts)
+            table[prop] = np.sqrt(np.add.reduceat(dev * dev, starts) / counts)
+        elif prop == "intensity_min":
+            table[prop] = np.minimum.reduceat(values, starts).astype(np.float64)
+        elif prop == "intensity_max":
+            table[prop] = np.maximum.reduceat(values, starts).astype(np.float64)
     # Extra props take (mask, intensity) and use only intensity[mask]; each
     # cell's values are already one 1-D run, so the "mask" selects all of it.
     everything = slice(None)
@@ -166,7 +189,7 @@ def _quantify_masks(
     """
     extra_fns = tuple(EXTRA_PROPS[n] for n in extra_prop_names)
     if groups is not None:
-        return [_grouped_table(g, chunk_img, extra_fns) for g in groups]
+        return [_grouped_table(g, chunk_img, builtin_props, extra_fns) for g in groups]
     return [
         _to_global(
             regionprops_table(
@@ -265,7 +288,7 @@ def _intensity_worker_tiled(
     chunk_masks = _read_masks(mask_srcs, rrs, rre, ccs, cce)
     groups = (
         [_group_pixels(m) for m in chunk_masks]
-        if builtin_props == _VALUE_ONLY_BUILTINS
+        if _VALUE_ONLY_BUILTINS.issuperset(builtin_props)
         else None
     )
     results = []
@@ -302,7 +325,7 @@ def _intensity_worker_nontiled(
     chunk_img = full_channel[rrs:rre, ccs:cce]
     groups = (
         [_group_pixels(m) for m in chunk_masks]
-        if builtin_props == _VALUE_ONLY_BUILTINS
+        if _VALUE_ONLY_BUILTINS.issuperset(builtin_props)
         else None
     )
     return [
