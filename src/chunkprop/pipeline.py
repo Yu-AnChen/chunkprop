@@ -1,6 +1,7 @@
 """
-Pipeline: orchestrates mask loading, zarr conversion, overlap computation,
-morphology pass, per-channel intensity passes, and CSV/parquet output.
+Pipeline: orchestrates mask preparation (tiled masks read in place, others
+converted to zarr), overlap computation, the morphology and intensity passes
+in one process pool, and CSV/parquet output.
 """
 
 import logging
@@ -42,7 +43,7 @@ class Pipeline:
     Parameters
     ----------
     mask_paths : list of str
-        Paths to segmentation mask TIFFs (int32, one per mask type).
+        Paths to segmentation mask TIFFs (integer labels, one per mask type).
     img_path : str
         Path to multichannel OME-TIFF or HDF5 image.
     marker_csv_path : str
@@ -242,7 +243,6 @@ class Pipeline:
 
         if sum_mean:
             channel_arrays = collect_means(
-                m_tasks,
                 mean_futs,
                 self._channel_names,
                 valid_labels,

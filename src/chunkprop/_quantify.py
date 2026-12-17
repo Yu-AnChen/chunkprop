@@ -1,5 +1,26 @@
 """
-Chunked regionprops passes with incremental accumulators.
+Chunked morphology and intensity passes with incremental accumulators.
+
+Which intensity path runs
+-------------------------
+=========================  ===========================  ======================
+Requested intensity props  Path                         Chunks
+=========================  ===========================  ======================
+none (default mean),       sum-based mean:              no overlap; sums add
+tiled image                ``mean_tasks`` /             up across chunks, so
+                           ``collect_means``            whole labels are exact
+only pixel-value props     grouped: pixels sorted by    overlapping; each cell
+(mean, std, min, max,      label once per chunk, stats  from the chunk where
+median, gini, sum), or     per cell's 1-D values        its area is largest
+the default on a
+non-tiled image
+anything else (weighted    regionprops_table            overlapping, as above
+centroid, moments, ...)
+=========================  ===========================  ======================
+
+Tiled images run chunk-major in a process pool: a task is (chunk, channel
+group), reading the mask chunks once and the image one channel at a time.
+Non-tiled TIFF and HDF5 load one full channel and run its chunks in threads.
 
 RAM contract
 ------------
@@ -7,17 +28,14 @@ Morphology pass : dict accumulator — one entry per cell, updated in-place as
                   chunks arrive; no intermediate DataFrames.
 Intensity pass  : pre-allocated numpy arrays of length n_cells per mask
                   (indexed by position in the sorted label list, so sparse or
-                  huge label IDs cost nothing) — one per intensity property
-                  plus one for best-area tracking; updated in-place per chunk.
-                  Tasks are (chunk, channel group): a worker reads the mask
-                  chunks once and the image one channel at a time, so it holds
-                  one chunk per mask plus one image chunk.
+                  huge label IDs cost nothing), updated in-place per chunk. A
+                  worker holds one chunk per mask plus one image chunk.
 
 Neither pass materialises more than ``n_jobs`` chunks at once.
 
 Parallelism notes
 -----------------
-Process-based parallelism (ProcessPoolExecutor / loky) is used for tiled images
+Process-based parallelism (ProcessPoolExecutor, spawn) is used for tiled images
 so that skimage regionprops — which holds the GIL — actually runs in parallel.
 
 ``cache=False`` in regionprops_table was benchmarked and rejected: it produced
@@ -164,6 +182,8 @@ def _grouped_table(
             table[prop] = np.minimum.reduceat(values, starts).astype(np.float64)
         elif prop == "intensity_max":
             table[prop] = np.maximum.reduceat(values, starts).astype(np.float64)
+        else:
+            raise ValueError(f"{prop!r} is not computed on the grouped path")
     # Extra props take (mask, intensity) and use only intensity[mask]; each
     # cell's values are already one 1-D run, so the "mask" selects all of it.
     everything = slice(None)
@@ -234,11 +254,14 @@ def _mean_worker_tiled(
     ccs: int,
     cce: int,
     channel_axis: int | None,
-) -> list[tuple[np.ndarray, np.ndarray, list[np.ndarray]]]:
+    count_pixels: bool,
+) -> tuple[tuple[int, ...], list[tuple]]:
     """
     Per-label pixel counts and per-channel intensity sums for one chunk (no
     overlap needed: sums from different chunks add up exactly).
-    Returns, per mask, ``(labels, counts, [sums per channel])``, label 0 dropped.
+    Returns ``(channel_idxs, per_mask)`` with, per mask,
+    ``(labels, counts or None, [sums per channel])``, label 0 dropped. Counts
+    are returned only if ``count_pixels`` (one channel group per chunk).
     """
     per_mask = []  # (bins, n_bins, selected bins) per mask
     results = []
@@ -257,7 +280,7 @@ def _mean_worker_tiled(
             sel = sel[sel != 0]
             labels = sel
         per_mask.append((bins, len(counts), sel))
-        results.append((labels, counts[sel], []))
+        results.append((labels, counts[sel] if count_pixels else None, []))
 
     for channel_idx in channel_idxs:
         chunk_img = _read_channel(
@@ -266,7 +289,7 @@ def _mean_worker_tiled(
         weights = chunk_img.ravel()
         for (bins, n_bins, sel), (_, _, sums) in zip(per_mask, results):
             sums.append(np.bincount(bins, weights=weights, minlength=n_bins)[sel])
-    return results
+    return channel_idxs, results
 
 
 def _intensity_worker_tiled(
@@ -279,6 +302,7 @@ def _intensity_worker_tiled(
     cce: int,
     builtin_props: tuple[str, ...],
     extra_prop_names: tuple[str, ...],
+    grouped: bool,
     channel_axis: int | None,
 ) -> list[list[dict]]:
     """
@@ -287,11 +311,7 @@ def _intensity_worker_tiled(
     Returns ``results[channel][mask]``.
     """
     chunk_masks = _read_masks(mask_srcs, rrs, rre, ccs, cce)
-    groups = (
-        [_group_pixels(m) for m in chunk_masks]
-        if _VALUE_ONLY_BUILTINS.issuperset(builtin_props)
-        else None
-    )
+    groups = [_group_pixels(m) for m in chunk_masks] if grouped else None
     results = []
     for channel_idx in channel_idxs:
         chunk_img = _read_channel(
@@ -320,15 +340,12 @@ def _intensity_worker_nontiled(
     cce: int,
     builtin_props: tuple[str, ...],
     extra_prop_names: tuple[str, ...],
+    grouped: bool,
 ) -> list[list[dict]]:
     """Used for non-tiled TIFFs and HDF5 (full channel already in RAM)."""
     chunk_masks = _read_masks(mask_srcs, rrs, rre, ccs, cce)
     chunk_img = full_channel[rrs:rre, ccs:cce]
-    groups = (
-        [_group_pixels(m) for m in chunk_masks]
-        if _VALUE_ONLY_BUILTINS.issuperset(builtin_props)
-        else None
-    )
+    groups = [_group_pixels(m) for m in chunk_masks] if grouped else None
     return [
         _quantify_masks(
             chunk_masks, chunk_img, rrs, ccs, builtin_props, extra_prop_names, groups
@@ -448,9 +465,10 @@ def intensity_pass(
     """
     Quantify every channel against every mask.
 
-    General path (regionprops). When only the default ``intensity_mean`` is
-    requested on a tiled image the pipeline uses ``mean_tasks`` /
-    ``collect_means`` instead.
+    Overlapping chunks, measured from label-grouped pixels when only
+    pixel-value props are requested, else with regionprops (see the module
+    docstring). When only the default ``intensity_mean`` is requested on a
+    tiled image the pipeline uses ``mean_tasks`` / ``collect_means`` instead.
 
     Tiled images run chunk-major: each task covers one chunk and a group of
     channels, reading the mask chunks once and the image one channel at a
@@ -469,7 +487,9 @@ def intensity_pass(
         )
     )
     extra_prop_names = tuple(p for p in _props if p in EXTRA_PROPS)
-    props = (builtin_props, extra_prop_names)
+    # Only pixel-value props requested: measure from label-grouped pixels.
+    grouped = _VALUE_ONLY_BUILTINS.issuperset(builtin_props)
+    props = (builtin_props, extra_prop_names, grouped)
     mask_dirs = tuple(mask_srcs)
     coords = list(iter_chunk_coords(shape, chunk_size, overlap))
     n_channels = len(channel_names)
@@ -485,7 +505,10 @@ def intensity_pass(
     if img_format == "tiff_tiled":
         groups = _channel_groups(n_channels, len(coords), n_jobs)
         log.info(
-            "Intensity pass: %d chunks x %d channel group(s)", len(coords), len(groups)
+            "Intensity pass (%s): %d chunks x %d channel group(s)",
+            "grouped pixel values" if grouped else "regionprops",
+            len(coords),
+            len(groups),
         )
         futures = [
             (
@@ -561,14 +584,21 @@ def mean_tasks(
     )
     mask_dirs = tuple(mask_srcs)
     return [
-        (_mean_worker_tiled, mask_dirs, img_path, group, *chunk, channel_axis)
+        (
+            _mean_worker_tiled,
+            mask_dirs,
+            img_path,
+            group,
+            *chunk,
+            channel_axis,
+            g == 0,  # count each chunk's pixels in its first channel group only
+        )
         for chunk in coords
-        for group in groups
+        for g, group in enumerate(groups)
     ]
 
 
 def collect_means(
-    tasks: list[tuple],
     futures: list,
     channel_names: list[str],
     valid_labels: list[np.ndarray],
@@ -587,16 +617,13 @@ def collect_means(
     counts = [np.zeros(len(v), dtype=np.int64) for v in valid_labels]
     sums = [np.zeros((len(channel_names), len(v))) for v in valid_labels]
     with logging_redirect_tqdm():
-        for task, future in tqdm.tqdm(
-            list(zip(tasks, futures)),
-            desc="intensity",
-            leave=False,
-            disable=not sys.stderr.isatty(),
+        for future in tqdm.tqdm(
+            futures, desc="intensity", leave=False, disable=not sys.stderr.isatty()
         ):
-            group = task[3]
-            for m, (labels, chunk_counts, chunk_sums) in enumerate(future.result()):
+            group, per_mask = future.result()
+            for m, (labels, chunk_counts, chunk_sums) in enumerate(per_mask):
                 idx = np.searchsorted(valid_labels[m], labels)
-                if group[0] == 0:  # count pixels once per chunk
+                if chunk_counts is not None:
                     counts[m][idx] += chunk_counts
                 for ch, channel_sums in zip(group, chunk_sums):
                     sums[m][ch, idx] += channel_sums
@@ -634,7 +661,7 @@ def _consume(
     # Largest area seen so far, per (mask, channel group).
     best_area: dict[tuple, np.ndarray] = {}
     with logging_redirect_tqdm():
-        # Submission order — see morphology_pass.
+        # Submission order — see collect_morphology.
         for group, future in tqdm.tqdm(
             futures, desc=desc, leave=False, disable=not sys.stderr.isatty()
         ):
