@@ -9,6 +9,7 @@ Creates a small tiled OME-TIFF image + mask, runs the pipeline, and checks:
 """
 
 import logging
+import os
 import pathlib
 
 import numpy as np
@@ -408,6 +409,40 @@ def test_large_label_ids(tmp_path, dtype, offset):
 
     assert list(df.index) == list(range(offset + 1, offset + n_cells + 1))
     np.testing.assert_allclose(df["CH0"], (df.index - offset) * 100)
+
+
+def test_mask_files_released_after_run(tmp_path):
+    """
+    A run leaves no mask TIFF open: the file can be replaced, and a second run
+    in the same process reads the new mask (non-tiled image, so masks are also
+    read by threads in this process).
+    """
+    mask_path, img_path, markers, _, n_cells = make_synthetic_data(
+        tmp_path, n_channels=1, tile_size=64  # mask tiles fit a chunk: in place
+    )
+    img = tifffile.imread(img_path)
+    tifffile.imwrite(img_path, img)  # strips: non-tiled intensity path
+    mask = tifffile.imread(mask_path)
+
+    def run(out):
+        chunkprop.ExtractSingleCells(
+            masks=[mask_path],
+            image=img_path,
+            channel_names=markers,
+            output=str(out),
+            n_jobs=2,
+            chunk_size=64,
+        )
+        return pd.read_csv(next(out.glob("*.csv")))
+
+    first = run(tmp_path / "out1")
+    os.remove(mask_path)  # fails on Windows if a handle is still open
+    shifted = np.where(mask > 0, mask + 1000, 0).astype(mask.dtype)
+    tifffile.imwrite(mask_path, shifted, tile=(64, 64), compression="zlib")
+    second = run(tmp_path / "out2")
+
+    np.testing.assert_array_equal(second["CellID"], first["CellID"] + 1000)
+    np.testing.assert_allclose(second["CH0"], first["CH0"])
 
 
 def test_oversized_cell_consistent_across_passes(tmp_path):
