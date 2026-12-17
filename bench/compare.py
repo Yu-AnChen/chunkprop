@@ -25,7 +25,9 @@ def compare(ref: pd.DataFrame, got: pd.DataFrame) -> list[str]:
     if not ref.index.equals(got.index):
         only_ref = len(ref.index.difference(got.index))
         only_got = len(got.index.difference(ref.index))
-        problems.append(f"CellIDs differ: {only_ref} only in mcquant, {only_got} only in chunkprop")
+        problems.append(
+            f"CellIDs differ: {only_ref} only in mcquant, {only_got} only in chunkprop"
+        )
         common = ref.index.intersection(got.index)
         ref, got = ref.loc[common], got.loc[common]
     missing = [c for c in ref.columns if c not in got.columns]
@@ -37,7 +39,9 @@ def compare(ref: pd.DataFrame, got: pd.DataFrame) -> list[str]:
         bad = ~np.isclose(g, r, rtol=0, atol=atol, equal_nan=True)
         if bad.any():
             worst = np.nanmax(np.abs(g - r))
-            problems.append(f"{col}: {bad.sum()}/{len(r)} cells off, max |diff| {worst:.4g}")
+            problems.append(
+                f"{col}: {bad.sum()}/{len(r)} cells off, max |diff| {worst:.4g}"
+            )
     return problems
 
 
