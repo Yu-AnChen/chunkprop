@@ -99,6 +99,58 @@ def _read_masks(
     return [read_mask_chunk(src, rrs, rre, ccs, cce) for src in mask_srcs]
 
 
+# Built-in props that depend only on each cell's pixel values, not on where
+# the pixels are. With only these (plus EXTRA_PROPS, which use just
+# intensity[mask]) a chunk is measured from label-grouped pixels instead of
+# regionprops, whose per-cell region objects cost more than the stats.
+_VALUE_ONLY_BUILTINS = ("label", "area", "intensity_mean")
+
+
+def _group_pixels(
+    chunk_mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Flat pixel indices of a mask chunk sorted by label, so each cell's pixels
+    are one contiguous run. Returns ``(order, labels, starts, counts)``.
+    Computed once per chunk and reused for every channel.
+    """
+    flat = chunk_mask.ravel()
+    fg = np.flatnonzero(flat)
+    order = fg[np.argsort(flat[fg], kind="stable")]
+    sorted_labels = flat[order]
+    if sorted_labels.size == 0:
+        empty = np.empty(0, dtype=np.int64)
+        return order, sorted_labels, empty, empty
+    starts = np.flatnonzero(np.r_[True, sorted_labels[1:] != sorted_labels[:-1]])
+    counts = np.diff(np.r_[starts, sorted_labels.size])
+    return order, sorted_labels[starts], starts, counts
+
+
+def _grouped_table(
+    group: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    chunk_img: np.ndarray,
+    extra_fns: tuple,
+) -> dict:
+    """regionprops_table-like output for value-only props from grouped pixels."""
+    order, labels, starts, counts = group
+    values = chunk_img.ravel()[order]
+    table = {"label": labels, "area": counts.astype(np.float64)}
+    table["intensity_mean"] = (
+        np.add.reduceat(values, starts, dtype=np.float64) / counts
+        if labels.size
+        else np.empty(0)
+    )
+    # Extra props take (mask, intensity) and use only intensity[mask]; each
+    # cell's values are already one 1-D run, so the "mask" selects all of it.
+    everything = slice(None)
+    for fn in extra_fns:
+        table[fn.__name__] = np.array(
+            [fn(everything, values[s : s + c]) for s, c in zip(starts, counts)],
+            dtype=np.float64,
+        )
+    return table
+
+
 def _quantify_masks(
     chunk_masks: list[np.ndarray],
     chunk_img: np.ndarray,
@@ -106,9 +158,15 @@ def _quantify_masks(
     ccs: int,
     builtin_props: tuple[str, ...],
     extra_prop_names: tuple[str, ...],
+    groups: list | None = None,
 ) -> list[dict]:
-    """Run regionprops for every mask chunk against one image chunk."""
+    """
+    Measure every mask chunk against one image chunk: from ``groups``
+    (``_group_pixels`` per mask) for value-only props, else regionprops.
+    """
     extra_fns = tuple(EXTRA_PROPS[n] for n in extra_prop_names)
+    if groups is not None:
+        return [_grouped_table(g, chunk_img, extra_fns) for g in groups]
     return [
         _to_global(
             regionprops_table(
@@ -205,6 +263,11 @@ def _intensity_worker_tiled(
     Returns ``results[channel][mask]``.
     """
     chunk_masks = _read_masks(mask_srcs, rrs, rre, ccs, cce)
+    groups = (
+        [_group_pixels(m) for m in chunk_masks]
+        if builtin_props == _VALUE_ONLY_BUILTINS
+        else None
+    )
     results = []
     for channel_idx in channel_idxs:
         chunk_img = _read_channel(
@@ -212,7 +275,13 @@ def _intensity_worker_tiled(
         )
         results.append(
             _quantify_masks(
-                chunk_masks, chunk_img, rrs, ccs, builtin_props, extra_prop_names
+                chunk_masks,
+                chunk_img,
+                rrs,
+                ccs,
+                builtin_props,
+                extra_prop_names,
+                groups,
             )
         )
     return results
@@ -231,9 +300,14 @@ def _intensity_worker_nontiled(
     """Used for non-tiled TIFFs and HDF5 (full channel already in RAM)."""
     chunk_masks = _read_masks(mask_srcs, rrs, rre, ccs, cce)
     chunk_img = full_channel[rrs:rre, ccs:cce]
+    groups = (
+        [_group_pixels(m) for m in chunk_masks]
+        if builtin_props == _VALUE_ONLY_BUILTINS
+        else None
+    )
     return [
         _quantify_masks(
-            chunk_masks, chunk_img, rrs, ccs, builtin_props, extra_prop_names
+            chunk_masks, chunk_img, rrs, ccs, builtin_props, extra_prop_names, groups
         )
     ]
 

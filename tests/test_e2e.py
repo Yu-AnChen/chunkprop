@@ -19,6 +19,7 @@ import tifffile
 import pytest
 
 import chunkprop
+from chunkprop._props import EXTRA_PROPS
 
 
 # ---------------------------------------------------------------------------- #
@@ -333,6 +334,51 @@ def test_extra_intensity_props(tmp_path):
         np.testing.assert_allclose(df[f"CH{ch}_intensity_max"], expected)
         np.testing.assert_allclose(df[f"CH{ch}_intensity_sum"], expected * df["Area"])
         np.testing.assert_allclose(df[f"CH{ch}_gini_index"], 0, atol=1e-4)
+
+
+@pytest.mark.parametrize("label_offset", [0, 3_000_000_000])
+def test_value_only_props_match_regionprops(tmp_path, label_offset):
+    """Median, gini and sum (pixel-value-only props) match whole-image regionprops."""
+    mask_path, img_path, markers, _, n_cells = make_synthetic_data(
+        tmp_path, n_cells=200, n_channels=2, tile_size=64
+    )
+    mask = tifffile.imread(mask_path).astype(np.uint32)
+    mask[300:400, 495:505] = n_cells + 1  # spans several 64-px chunks
+    shifted = mask.copy()
+    shifted[mask > 0] += np.uint32(label_offset)
+    tifffile.imwrite(mask_path, shifted, tile=(64, 64), compression="zlib")
+    img = np.random.default_rng(0).integers(1, 1000, (2, 512, 512), dtype=np.uint16)
+    tifffile.imwrite(img_path, img, tile=(64, 64), compression="zlib")
+
+    out = str(tmp_path / "output")
+    props = ["intensity_median", "gini_index", "intensity_sum"]
+    chunkprop.ExtractSingleCells(
+        masks=[mask_path],
+        image=img_path,
+        channel_names=markers,
+        output=out,
+        n_jobs=2,
+        chunk_size=64,
+        intensity_props=props,
+    )
+    df = pd.read_csv(list(pathlib.Path(out).glob("*.csv"))[0]).set_index("CellID")
+    # Reference on the unshifted labels: skimage allocates per label value.
+    np.testing.assert_array_equal(df.index - label_offset, np.arange(1, n_cells + 2))
+
+    extra = tuple(EXTRA_PROPS[p] for p in props)
+    for ch in range(2):
+        ref = pd.DataFrame(
+            skimage.measure.regionprops_table(
+                mask,
+                img[ch],
+                properties=("label", "intensity_mean"),
+                extra_properties=extra,
+            )
+        ).set_index("label")
+        assert len(df) == len(ref) == n_cells + 1
+        np.testing.assert_allclose(df[f"CH{ch}"], ref["intensity_mean"], atol=1e-3)
+        for p in props:
+            np.testing.assert_allclose(df[f"CH{ch}_{p}"], ref[p], rtol=1e-6, atol=1e-3)
 
 
 @pytest.mark.parametrize(
