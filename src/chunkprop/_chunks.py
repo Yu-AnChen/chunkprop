@@ -4,7 +4,6 @@ Chunk coordinate computation, overlap estimation, and mask zarr conversion.
 
 import pathlib
 import sys
-import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Iterator
 import warnings
@@ -58,32 +57,6 @@ def mask_reads_in_place(mask_path: str, chunk_size: int) -> bool:
         )
 
 
-# Mask TIFFs read in place, opened once per process: path -> (store, array).
-_mask_tiffs: dict[str, tuple] = {}
-_mask_tiffs_lock = threading.Lock()
-
-
-def _open_mask_tiff(mask_path: str) -> zarr.Array:
-    """Open a mask TIFF's level 0 once per process (headers are parsed once)."""
-    with _mask_tiffs_lock:
-        if mask_path not in _mask_tiffs:
-            store = tifffile.imread(mask_path, aszarr=True, level=0)
-            _mask_tiffs[mask_path] = (store, zarr.open(store, mode="r"))
-        return _mask_tiffs[mask_path][1]
-
-
-def close_mask_tiffs() -> None:
-    """
-    Close this process's open mask TIFFs. The pipeline calls it when a run
-    ends, so the files are released and a later run in the same session
-    re-reads a mask rewritten at the same path.
-    """
-    with _mask_tiffs_lock:
-        for store, _ in _mask_tiffs.values():
-            store.close()
-        _mask_tiffs.clear()
-
-
 def read_mask_chunk(
     mask_src: str, rrs: int, rre: int, ccs: int, cce: int
 ) -> np.ndarray:
@@ -91,12 +64,17 @@ def read_mask_chunk(
     Read a mask window from either a converted zarr store (a directory) or a
     tiled mask TIFF read in place. Non-integer masks become int32, as in
     mask_to_zarr.
+
+    The TIFF is opened per read and closed right after: a single-level mask
+    opens in a few ms (~6 ms on a network share), which benchmarked the same
+    as keeping it open, and nothing holds the file between reads.
     """
     if pathlib.Path(mask_src).is_dir():
         z = zarr.open_array(pathlib.Path(mask_src), mode="r")
+        chunk = np.asarray(z[rrs:rre, ccs:cce])
     else:
-        z = _open_mask_tiff(mask_src)
-    chunk = np.asarray(z[rrs:rre, ccs:cce])
+        with tifffile.imread(mask_src, aszarr=True, level=0) as store:
+            chunk = np.asarray(zarr.open(store, mode="r")[rrs:rre, ccs:cce])
     return chunk if np.issubdtype(chunk.dtype, np.integer) else chunk.astype(np.int32)
 
 

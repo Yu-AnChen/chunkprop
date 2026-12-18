@@ -13,7 +13,6 @@ from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 
 from ._chunks import (
-    close_mask_tiffs,
     compute_chunk_size,
     compute_overlap,
     mask_reads_in_place,
@@ -127,12 +126,6 @@ class Pipeline:
         )
 
     def run(self) -> None:
-        try:
-            self._run()
-        finally:
-            close_mask_tiffs()  # opened here by the overlap scan / thread paths
-
-    def _run(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             # Prepare every mask first so one image pass can serve them all:
             # tiled masks are read in place, others converted to zarr.
@@ -162,9 +155,8 @@ class Pipeline:
             log.info("Overlap: %d px (per mask: %s)", overlap, overlaps)
 
             # One process pool shared by morphology and every intensity pass.
-            # Spawn on every platform: workers open their own file handles.
-            # Forked workers would inherit the parent's open mask TIFFs and
-            # race on their shared file offset (Linux default before 3.14).
+            # Spawn on every platform, so workers start the same everywhere and
+            # inherit no state or file handles from the parent.
             with ProcessPoolExecutor(
                 max_workers=self.n_jobs,
                 mp_context=multiprocessing.get_context("spawn"),
