@@ -8,15 +8,20 @@ Creates a small tiled OME-TIFF image + mask, runs the pipeline, and checks:
   - Intensity and morphology values are sensible
 """
 
+import logging
+import os
 import pathlib
 
+import h5py
 import numpy as np
 import pandas as pd
 import skimage.measure
+import skimage.morphology
 import tifffile
 import pytest
 
 import chunkprop
+from chunkprop._props import EXTRA_PROPS
 
 
 # ---------------------------------------------------------------------------- #
@@ -220,12 +225,243 @@ def test_multi_chunk_matches_whole_image(tmp_path):
         )
 
 
-def test_extra_intensity_props(tmp_path):
-    """Requested skimage and custom intensity props all reach the output."""
+@pytest.mark.parametrize(
+    "mask_options, in_place",
+    [
+        ({"tile": (64, 64), "compression": "zlib"}, True),
+        ({"compression": "zlib"}, False),  # strips: converted to zarr
+        ({"tile": (128, 128)}, False),  # tiles larger than a chunk: converted
+    ],
+)
+def test_mask_read_in_place_or_converted(tmp_path, caplog, mask_options, in_place):
+    """Masks read in place and masks converted to zarr give the same results."""
     mask_path, img_path, markers, _, n_cells = make_synthetic_data(
-        tmp_path, n_channels=2
+        tmp_path, n_cells=200, n_channels=2, tile_size=64
     )
+    mask = tifffile.imread(mask_path)
+    mask[300:400, 495:505] = n_cells + 1  # spans several 64-px chunks
+    tifffile.imwrite(mask_path, mask, **mask_options)
+    img = np.random.default_rng(0).integers(1, 1000, (2, 512, 512), dtype=np.uint16)
+    tifffile.imwrite(img_path, img, tile=(64, 64), compression="zlib")
+
     out = str(tmp_path / "output")
+    with caplog.at_level(logging.INFO, logger="chunkprop"):
+        chunkprop.ExtractSingleCells(
+            masks=[mask_path],
+            image=img_path,
+            channel_names=markers,
+            output=out,
+            n_jobs=2,
+            chunk_size=64,
+        )
+    assert ("Reading tiled mask in place" in caplog.text) == in_place
+    df = pd.read_csv(list(pathlib.Path(out).glob("*.csv"))[0]).set_index("CellID")
+
+    ref = pd.DataFrame(
+        skimage.measure.regionprops_table(
+            mask, img[1], properties=("label", "area", "intensity_mean")
+        )
+    ).set_index("label")
+    assert len(df) == len(ref) == n_cells + 1
+    np.testing.assert_array_equal(df["Area"], ref["area"])
+    np.testing.assert_allclose(df["CH1"], ref["intensity_mean"], atol=1e-3)
+
+
+@pytest.mark.parametrize("tasks_per_worker", [8, 64])  # 1 and 2 channel groups
+@pytest.mark.parametrize(
+    "props",
+    [None, ["intensity_median"], ["centroid_weighted"]],
+    ids=["sum-mean", "grouped", "regionprops"],
+)
+def test_multiple_masks_share_one_image_pass(
+    tmp_path, monkeypatch, tasks_per_worker, props
+):
+    """
+    Masks quantified together (one image read per chunk, shared overlap) must
+    each match whole-image regionprops, even when only one of them needs a
+    large overlap, with channels done in one group per chunk or split.
+    """
+    monkeypatch.setattr(chunkprop._quantify, "_TASKS_PER_WORKER", tasks_per_worker)
+    cell_path, img_path, markers, _, n_cells = make_synthetic_data(
+        tmp_path, n_cells=200, n_channels=2, tile_size=64
+    )
+    cell = tifffile.imread(cell_path)
+    cell[300:400, 495:505] = n_cells + 1  # needs a large overlap
+    tifffile.imwrite(cell_path, cell, tile=(64, 64), compression="zlib")
+    # Second mask: shrunken cells, sparse labels, no elongated cell.
+    nucleus = np.where(skimage.morphology.erosion(cell, np.ones((7, 7))) > 0, cell, 0)
+    nucleus[300:400, 495:505] = 0
+    nucleus = np.where(nucleus > 0, nucleus * 7, 0).astype(np.int32)
+    nucleus_path = str(tmp_path / "nucleus.ome.tif")
+    tifffile.imwrite(nucleus_path, nucleus, tile=(64, 64), compression="zlib")
+    img = np.random.default_rng(1).integers(1, 1000, (2, 512, 512), dtype=np.uint16)
+    tifffile.imwrite(img_path, img, tile=(64, 64), compression="zlib")
+
+    out = tmp_path / "output"
+    chunkprop.ExtractSingleCells(
+        masks=[cell_path, nucleus_path],
+        image=img_path,
+        channel_names=markers,
+        output=str(out),
+        n_jobs=2,
+        chunk_size=64,
+        intensity_props=props,
+    )
+
+    median = props == ["intensity_median"]
+    extra = (EXTRA_PROPS["intensity_median"],) if median else ()
+    for mask, stem in ((cell, "mask"), (nucleus, "nucleus")):
+        (csv,) = out.glob(f"*_{stem}.csv")
+        df = pd.read_csv(csv).set_index("CellID")
+        for ch in range(2):
+            ref = pd.DataFrame(
+                skimage.measure.regionprops_table(
+                    mask,
+                    img[ch],
+                    properties=("label", "area", "intensity_mean"),
+                    extra_properties=extra,
+                )
+            ).set_index("label")
+            assert df.index.equals(ref.index)
+            np.testing.assert_array_equal(df["Area"], ref["area"])
+            np.testing.assert_allclose(df[f"CH{ch}"], ref["intensity_mean"], atol=1e-3)
+            if median:
+                np.testing.assert_allclose(
+                    df[f"CH{ch}_intensity_median"], ref["intensity_median"], atol=1e-3
+                )
+
+
+def _write_tiled_cyx(path, img):
+    tifffile.imwrite(path + ".ome.tif", img, tile=(32, 32), compression="zlib")
+    return path + ".ome.tif"
+
+
+def _write_strip_cyx(path, img):
+    tifffile.imwrite(path + ".ome.tif", img, compression="zlib")
+    return path + ".ome.tif"
+
+
+def _write_tiled_yxc(path, img):
+    tifffile.imwrite(
+        path + ".tif",
+        np.moveaxis(img, 0, -1),
+        tile=(32, 32),
+        photometric="rgb",
+        planarconfig="contig",
+    )
+    return path + ".tif"
+
+
+def _write_strip_yxc(path, img):
+    tifffile.imwrite(
+        path + ".tif", np.moveaxis(img, 0, -1), photometric="rgb", planarconfig="contig"
+    )
+    return path + ".tif"
+
+
+def _write_hdf5(path, img):
+    with h5py.File(path + ".h5", "w") as f:
+        f["data"] = np.moveaxis(img, 0, -1)[None]  # (1, Y, X, C)
+    return path + ".h5"
+
+
+_FORMATS = {
+    "tiled-cyx-u16": (_write_tiled_cyx, np.uint16),
+    "tiled-cyx-f32": (_write_tiled_cyx, np.float32),
+    "strip-cyx-u16": (_write_strip_cyx, np.uint16),
+    "hdf5-u16": (_write_hdf5, np.uint16),
+    "tiled-yxc-rgb": (_write_tiled_yxc, np.uint8),
+    "strip-yxc-rgb": (_write_strip_yxc, np.uint8),
+}
+_VALUE_PROPS = ["intensity_std", "intensity_max", "intensity_median", "gini_index"]
+
+
+@pytest.mark.parametrize("fmt", list(_FORMATS))
+@pytest.mark.parametrize(
+    "props",
+    [None, _VALUE_PROPS, ["intensity_max", "centroid_weighted"]],
+    ids=["sum-mean", "grouped", "regionprops"],
+)
+def test_image_formats_all_paths(tmp_path, fmt, props):
+    """
+    Every image layout (tiled/strip TIFF, CYX/YXC, HDF5, integer/float) on each
+    intensity path matches whole-image regionprops, on a 200 px image whose
+    edge chunks are ragged and with cells on the border spanning chunks.
+    """
+    writer, dtype = _FORMATS[fmt]
+    h = w = 200
+    mask = np.zeros((h, w), np.uint32)
+    k = 1
+    for r in range(3, h - 12, 13):
+        for c in range(3, w - 12, 13):
+            mask[r : r + 11, c : c + 11] = k
+            k += 1
+    mask[100:180, 197:200] = k  # right border, spans chunks
+    mask[197:200, 0:90] = k + 1  # bottom border
+    mask_path = str(tmp_path / "mask.ome.tif")
+    tifffile.imwrite(mask_path, mask, tile=(32, 32), compression="zlib")
+    n_ch = 3 if "rgb" in fmt else 2
+    rng = np.random.default_rng(0)
+    if dtype == np.float32:
+        img = rng.normal(100, 30, (n_ch, h, w)).astype(np.float32)
+    else:
+        img = rng.integers(0, np.iinfo(dtype).max, (n_ch, h, w), dtype=dtype)
+    img_path = writer(str(tmp_path / "img"), img)
+    markers = str(tmp_path / "markers.csv")
+    pd.DataFrame({"marker_name": [f"CH{i}" for i in range(n_ch)]}).to_csv(
+        markers, index=False
+    )
+
+    out = tmp_path / "output"
+    chunkprop.ExtractSingleCells(
+        masks=[mask_path],
+        image=img_path,
+        channel_names=markers,
+        output=str(out),
+        n_jobs=2,
+        chunk_size=64,
+        intensity_props=props,
+    )
+    df = pd.read_csv(next(out.glob("*.csv"))).set_index("CellID")
+
+    builtins = [p for p in props or [] if p not in EXTRA_PROPS]
+    extras = [p for p in props or [] if p in EXTRA_PROPS]
+    for ch in range(n_ch):
+        ref = pd.DataFrame(
+            skimage.measure.regionprops_table(
+                mask,
+                img[ch],
+                properties=("label", "area", "intensity_mean", *builtins),
+                extra_properties=tuple(EXTRA_PROPS[p] for p in extras),
+            )
+        ).set_index("label")
+        assert df.index.equals(ref.index)
+        np.testing.assert_array_equal(df["Area"], ref["area"])
+        pairs = [(f"CH{ch}", "intensity_mean")]
+        pairs += [(f"CH{ch}_{p}", p) for p in builtins + extras if p in ref]
+        pairs += [(f"CH{ch}_{p}-{i}", f"{p}-{i}") for p in builtins for i in (0, 1)]
+        for col, ref_col in pairs:
+            if ref_col in ref:
+                np.testing.assert_allclose(df[col], ref[ref_col], rtol=1e-4, atol=1e-3)
+
+
+@pytest.mark.parametrize("label_offset", [0, 3_000_000_000])
+def test_value_only_props_match_regionprops(tmp_path, label_offset):
+    """Pixel-value-only props (grouped path) match whole-image regionprops."""
+    mask_path, img_path, markers, _, n_cells = make_synthetic_data(
+        tmp_path, n_cells=200, n_channels=2, tile_size=64
+    )
+    mask = tifffile.imread(mask_path).astype(np.uint32)
+    mask[300:400, 495:505] = n_cells + 1  # spans several 64-px chunks
+    shifted = mask.copy()
+    shifted[mask > 0] += np.uint32(label_offset)
+    tifffile.imwrite(mask_path, shifted, tile=(64, 64), compression="zlib")
+    img = np.random.default_rng(0).integers(1, 1000, (2, 512, 512), dtype=np.uint16)
+    tifffile.imwrite(img_path, img, tile=(64, 64), compression="zlib")
+
+    out = str(tmp_path / "output")
+    builtins = ["intensity_std", "intensity_min", "intensity_max"]
+    props = ["intensity_median", "gini_index", "intensity_sum"]
     chunkprop.ExtractSingleCells(
         masks=[mask_path],
         image=img_path,
@@ -233,15 +469,26 @@ def test_extra_intensity_props(tmp_path):
         output=out,
         n_jobs=2,
         chunk_size=64,
-        intensity_props=["intensity_max", "gini_index", "intensity_sum"],
+        intensity_props=builtins + props,
     )
     df = pd.read_csv(list(pathlib.Path(out).glob("*.csv"))[0]).set_index("CellID")
+    # Reference on the unshifted labels: skimage allocates per label value.
+    np.testing.assert_array_equal(df.index - label_offset, np.arange(1, n_cells + 2))
 
+    extra = tuple(EXTRA_PROPS[p] for p in props)
     for ch in range(2):
-        expected = df.index * 100 + ch * 10  # constant intensity per cell
-        np.testing.assert_allclose(df[f"CH{ch}_intensity_max"], expected)
-        np.testing.assert_allclose(df[f"CH{ch}_intensity_sum"], expected * df["Area"])
-        np.testing.assert_allclose(df[f"CH{ch}_gini_index"], 0, atol=1e-4)
+        ref = pd.DataFrame(
+            skimage.measure.regionprops_table(
+                mask,
+                img[ch],
+                properties=("label", "intensity_mean", *builtins),
+                extra_properties=extra,
+            )
+        ).set_index("label")
+        assert len(df) == len(ref) == n_cells + 1
+        np.testing.assert_allclose(df[f"CH{ch}"], ref["intensity_mean"], atol=1e-3)
+        for p in builtins + props:
+            np.testing.assert_allclose(df[f"CH{ch}_{p}"], ref[p], rtol=1e-6, atol=1e-3)
 
 
 @pytest.mark.parametrize(
@@ -270,6 +517,83 @@ def test_large_label_ids(tmp_path, dtype, offset):
 
     assert list(df.index) == list(range(offset + 1, offset + n_cells + 1))
     np.testing.assert_allclose(df["CH0"], (df.index - offset) * 100)
+
+
+def test_mask_files_released_after_run(tmp_path):
+    """
+    A run leaves no mask TIFF open: the file can be replaced, and a second run
+    in the same process reads the new mask (non-tiled image, so masks are also
+    read by threads in this process).
+    """
+    mask_path, img_path, markers, _, n_cells = make_synthetic_data(
+        tmp_path,
+        n_channels=1,
+        tile_size=64,  # mask tiles fit a chunk: in place
+    )
+    img = tifffile.imread(img_path)
+    tifffile.imwrite(img_path, img)  # strips: non-tiled intensity path
+    mask = tifffile.imread(mask_path)
+
+    def run(out):
+        chunkprop.ExtractSingleCells(
+            masks=[mask_path],
+            image=img_path,
+            channel_names=markers,
+            output=str(out),
+            n_jobs=2,
+            chunk_size=64,
+        )
+        return pd.read_csv(next(out.glob("*.csv")))
+
+    first = run(tmp_path / "out1")
+    os.remove(mask_path)  # fails on Windows if a handle is still open
+    shifted = np.where(mask > 0, mask + 1000, 0).astype(mask.dtype)
+    tifffile.imwrite(mask_path, shifted, tile=(64, 64), compression="zlib")
+    second = run(tmp_path / "out2")
+
+    np.testing.assert_array_equal(second["CellID"], first["CellID"] + 1000)
+    np.testing.assert_allclose(second["CH0"], first["CH0"])
+
+
+@pytest.mark.parametrize("case", ["oversized", "repeated_label"])
+def test_split_cell_default_mean(tmp_path, case):
+    """
+    Default props (sum-based mean): a label split into pieces, by the overlap
+    cap or by reuse in separate places, warns instead of failing, and its mean
+    covers the whole label, as whole-image regionprops does.
+    """
+    mask_path, img_path, markers, _, _ = make_synthetic_data(tmp_path, n_channels=1)
+    mask = np.zeros((512, 512), dtype=np.int32)
+    if case == "oversized":
+        mask[100:105, :] = 1  # 512 px long; chunk windows are at most 160 px
+    else:
+        mask[10:20, 10:20] = 1
+        mask[400:415, 400:415] = 1  # same label, far away
+    mask[200:210, 200:210] = 2  # an ordinary cell
+    tifffile.imwrite(mask_path, mask, tile=(64, 64))
+    img = np.random.default_rng(0).integers(1, 1000, (1, 512, 512), dtype=np.uint16)
+    tifffile.imwrite(img_path, img, tile=(64, 64))
+    pd.DataFrame({"marker_name": ["CH0"]}).to_csv(markers, index=False)
+
+    out = tmp_path / "output"
+    with pytest.warns(UserWarning, match=r"1 cell\(s\) are split.*CellID 1\."):
+        chunkprop.ExtractSingleCells(
+            masks=[mask_path],
+            image=img_path,
+            channel_names=markers,
+            output=str(out),
+            n_jobs=2,
+            chunk_size=64,
+        )
+    df = pd.read_csv(next(out.glob("*.csv"))).set_index("CellID")
+    ref = pd.DataFrame(
+        skimage.measure.regionprops_table(
+            mask, img[0], properties=("label", "area", "intensity_mean")
+        )
+    ).set_index("label")
+    np.testing.assert_allclose(df["CH0"], ref["intensity_mean"], atol=1e-3)
+    assert df.loc[2, "Area"] == ref.loc[2, "area"]
+    assert df.loc[1, "Area"] < ref.loc[1, "area"]  # largest piece only
 
 
 def test_oversized_cell_consistent_across_passes(tmp_path):
@@ -337,6 +661,19 @@ def test_invalid_props_rejected(tmp_path, kwargs):
             output_dir=str(tmp_path / "output"),
             **kwargs,
         )
+
+
+def test_channel_groups():
+    from chunkprop._quantify import _channel_groups
+
+    # Enough chunks for every worker: all channels share one mask read.
+    assert _channel_groups(40, n_chunks=42, n_jobs=4) == [tuple(range(40))]
+    # Few chunks: split channels so 8 workers get ~8 tasks each.
+    groups = _channel_groups(40, n_chunks=42, n_jobs=8)
+    assert [len(g) for g in groups] == [20, 20]
+    assert sum(groups, ()) == tuple(range(40))
+    # Never more groups than channels.
+    assert len(_channel_groups(3, n_chunks=1, n_jobs=8)) == 3
 
 
 def test_chunk_size_snap():
