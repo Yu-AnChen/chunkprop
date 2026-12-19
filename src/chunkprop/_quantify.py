@@ -5,10 +5,11 @@ RAM contract
 ------------
 Morphology pass : dict accumulator — one entry per cell, updated in-place as
                   chunks arrive; no intermediate DataFrames.
-Intensity pass  : pre-allocated numpy arrays of length (max_label + 1) —
-                  one per intensity property plus one for best-area tracking;
-                  updated in-place per chunk; columns added to the output
-                  DataFrame at the end of each channel.
+Intensity pass  : pre-allocated numpy arrays of length n_cells (indexed by
+                  position in the sorted label list, so sparse or huge label
+                  IDs cost nothing) — one per intensity property plus one for
+                  best-area tracking; updated in-place per chunk; columns
+                  added to the output DataFrame at the end of each channel.
 
 Neither pass materialises more than ``n_jobs`` chunks at once.
 
@@ -23,26 +24,46 @@ did not move the needle on peak RSS because the worker process memory footprint
 (chunk data + skimage internals) is the actual bottleneck, not the property cache.
 """
 
+import functools
 import sys
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import nullcontext
 
 import h5py
 import numpy as np
 import pandas as pd
-import skimage.measure
 import tifffile
 import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
 import zarr
 
-from ._chunks import iter_chunk_coords
+from ._chunks import iter_chunk_coords, regionprops_table
 from ._props import EXTRA_PROPS, MORPHOLOGY_PROPS, NAME_MAP, TAIL_COLS
 
 
 # ---------------------------------------------------------------------------- #
 #                               Worker functions                               #
 # ---------------------------------------------------------------------------- #
+
+# regionprops_table keys in image coordinates -> axis (0 = row, 1 = col).
+# Workers shift them by the chunk origin so results are in global coordinates.
+_COORD_KEYS = {
+    "centroid-0": 0,
+    "centroid-1": 1,
+    "centroid_weighted-0": 0,
+    "centroid_weighted-1": 1,
+    "bbox-0": 0,
+    "bbox-1": 1,
+    "bbox-2": 0,
+    "bbox-3": 1,
+}
+
+
+def _to_global(table: dict, rrs: int, ccs: int) -> dict:
+    for key, axis in _COORD_KEYS.items():
+        if key in table:
+            table[key] = table[key] + (rrs, ccs)[axis]
+    return table
 
 
 def _morph_worker(
@@ -52,12 +73,21 @@ def _morph_worker(
     ccs: int,
     cce: int,
     props: tuple[str, ...],
-) -> tuple[dict, int, int]:
+) -> dict:
     z = zarr.open_array(mask_zarr_dir, mode="r")
     chunk = np.asarray(z[rrs:rre, ccs:cce])
-    result = skimage.measure.regionprops_table(chunk, properties=props)
-    # Return raw dict + offsets; centroid correction applied in the main process
-    return result, rrs, ccs
+    result = regionprops_table(chunk, properties=props)
+    return _to_global(result, rrs, ccs)
+
+
+@functools.lru_cache(maxsize=None)
+def _open_image(img_path: str) -> zarr.Array:
+    """
+    Open the level-0 image once per worker process and reuse it for every
+    chunk and channel. Opening re-parses the TIFF/OME-XML headers: ~40-125 ms
+    for a 40-channel pyramid on a network share, times chunks x channels.
+    """
+    return zarr.open(tifffile.imread(img_path, aszarr=True, level=0), mode="r")
 
 
 def _intensity_worker_tiled(
@@ -73,7 +103,7 @@ def _intensity_worker_tiled(
     channel_axis: int | None,
 ) -> dict:
     mask_z = zarr.open_array(mask_zarr_dir, mode="r")
-    img_z = zarr.open(tifffile.imread(img_path, aszarr=True, level=0), mode="r")
+    img_z = _open_image(img_path)
 
     chunk_mask = np.asarray(mask_z[rrs:rre, ccs:cce])
     if channel_axis is None:
@@ -86,12 +116,13 @@ def _intensity_worker_tiled(
         raise ValueError(f"Unsupported channel_axis {channel_axis}")
 
     extra_fns = tuple(EXTRA_PROPS[n] for n in extra_prop_names)
-    return skimage.measure.regionprops_table(
+    result = regionprops_table(
         chunk_mask,
         chunk_img,
         properties=builtin_props,
         extra_properties=extra_fns,
     )
+    return _to_global(result, rrs, ccs)
 
 
 def _intensity_worker_nontiled(
@@ -110,12 +141,13 @@ def _intensity_worker_nontiled(
     chunk_img = full_channel[rrs:rre, ccs:cce]
 
     extra_fns = tuple(EXTRA_PROPS[n] for n in extra_prop_names)
-    return skimage.measure.regionprops_table(
+    result = regionprops_table(
         chunk_mask,
         chunk_img,
         properties=builtin_props,
         extra_properties=extra_fns,
     )
+    return _to_global(result, rrs, ccs)
 
 
 # ---------------------------------------------------------------------------- #
@@ -151,14 +183,16 @@ def morphology_pass(
     # Dict accumulator: label -> property dict (largest area seen wins)
     acc: dict[int, dict] = {}
 
+    # Consume in submission order, not completion order: when no chunk holds a
+    # whole cell (cell larger than the overlap cap), equal-area pieces tie, and
+    # a fixed order makes both passes pick the same piece on every run.
     with logging_redirect_tqdm():
         for future in tqdm.tqdm(
-            as_completed(futures),
-            total=len(futures),
+            futures,
             desc="morphology",
             disable=not sys.stderr.isatty(),
         ):
-            chunk_result, rrs, ccs = future.result()
+            chunk_result = future.result()
             labels = chunk_result["label"]
             areas = chunk_result["area"]
             n = len(labels)
@@ -171,11 +205,7 @@ def morphology_pass(
                     continue
                 existing = acc.get(lbl)
                 if existing is None or area > existing["area"]:
-                    row = {k: chunk_result[k][i] for k in chunk_result}
-                    # Apply centroid offset to convert chunk-local → global coords
-                    row["centroid-0"] = row["centroid-0"] + rrs
-                    row["centroid-1"] = row["centroid-1"] + ccs
-                    acc[lbl] = row
+                    acc[lbl] = {k: chunk_result[k][i] for k in chunk_result}
 
     if not acc:
         raise RuntimeError("No labelled cells found in mask.")
@@ -209,7 +239,6 @@ def intensity_pass(
     chunk_size: int,
     overlap: int,
     valid_labels: np.ndarray,
-    max_label: int,
     intensity_props: list[str] | None,
     executor: ProcessPoolExecutor,
     n_jobs: int,
@@ -218,24 +247,27 @@ def intensity_pass(
     """
     Quantify one image channel against the mask.
 
+    ``valid_labels`` must be sorted (as returned by the morphology pass).
     Returns a dict mapping column name -> 1-D numpy array of length
     ``len(valid_labels)``, in the same order as ``valid_labels``.
     """
     # Determine which props to compute
-    _props = list(intensity_props) if intensity_props else []
+    _props = list(intensity_props or [])
     builtin_props = tuple(
-        p for p in ["label", "area", "intensity_mean"] + _props if p not in EXTRA_PROPS
+        dict.fromkeys(
+            ["label", "area", "intensity_mean"]
+            + [p for p in _props if p not in EXTRA_PROPS]
+        )
     )
     extra_prop_names = tuple(p for p in _props if p in EXTRA_PROPS)
 
-    # Pre-allocate accumulators indexed by label
-    best_area = np.zeros(max_label + 1, dtype=np.int64)
-    # Map prop name -> accumulator array
-    # intensity_mean is always present; extras are additional
-    prop_keys = ["intensity_mean"] + list(extra_prop_names)
-    accs: dict[str, np.ndarray] = {
-        k: np.full(max_label + 1, np.nan, dtype=np.float64) for k in prop_keys
-    }
+    # Accumulators indexed by position in valid_labels. One per
+    # regionprops_table output key (e.g. 'intensity_mean',
+    # 'centroid_weighted-0', 'gini_index'), created on first sight because
+    # multi-valued props expand into several keys.
+    n_cells = len(valid_labels)
+    best_area = np.zeros(n_cells, dtype=np.int64)
+    accs: dict[str, np.ndarray] = {}
 
     coords = list(iter_chunk_coords(shape, chunk_size, overlap))
 
@@ -282,58 +314,39 @@ def intensity_pass(
 
     with exec_ctx:
         with logging_redirect_tqdm():
+            # Submission order — see morphology_pass.
             for future in tqdm.tqdm(
-                as_completed(futures),
-                total=len(futures),
+                futures,
                 desc=f"  {channel_name}",
                 leave=False,
                 disable=not sys.stderr.isatty(),
             ):
                 chunk_result = future.result()
-                labels = chunk_result["label"]
+                if len(chunk_result["label"]) == 0:
+                    continue
+
+                # Same mask as the morphology pass, so every label is present.
+                idx = np.searchsorted(valid_labels, chunk_result["label"])
                 areas = chunk_result["area"]
-                if len(labels) == 0:
+                better = areas > best_area[idx]
+                win = idx[better]
+                if len(win) == 0:
                     continue
 
-                # Clip to pre-allocated range (labels outside max_label are background/artifacts)
-                in_range = labels <= max_label
-                labels = labels[in_range]
-                areas = areas[in_range]
+                best_area[win] = areas[better]
+                for key, values in chunk_result.items():
+                    if key in ("label", "area"):
+                        continue
+                    if key not in accs:
+                        accs[key] = np.full(n_cells, np.nan, dtype=np.float64)
+                    accs[key][win] = values[better]
 
-                better = areas > best_area[labels]
-                win_labels = labels[better]
-                if len(win_labels) == 0:
-                    continue
-
-                best_area[win_labels] = areas[better]
-                for key in prop_keys:
-                    # Extra props may generate columns like 'gini_index' directly
-                    src_key = (
-                        key
-                        if key in chunk_result
-                        else _find_extra_key(chunk_result, key)
-                    )
-                    if src_key is not None:
-                        accs[key][win_labels] = chunk_result[src_key][in_range][better]
-
-    # Slice to valid labels only
+    # intensity_mean goes under the bare channel name.
     result: dict[str, np.ndarray] = {}
-    for key in prop_keys:
+    for key, acc in accs.items():
         col_name = channel_name if key == "intensity_mean" else f"{channel_name}_{key}"
-        result[col_name] = accs[key][valid_labels]
-
+        result[col_name] = acc
     return result
-
-
-def _find_extra_key(chunk_result: dict, prop_name: str) -> str | None:
-    """Find the actual key in chunk_result for an extra property (handles skimage suffixes)."""
-    if prop_name in chunk_result:
-        return prop_name
-    # skimage may name it directly as the function name
-    for k in chunk_result:
-        if k == prop_name or k.startswith(prop_name):
-            return k
-    return None
 
 
 def _load_full_channel(

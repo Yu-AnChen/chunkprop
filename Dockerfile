@@ -1,4 +1,4 @@
-FROM ghcr.io/prefix-dev/pixi:0.63.2-noble AS build
+FROM ghcr.io/prefix-dev/pixi:0.70.1-noble AS build
 
 WORKDIR /app
 COPY . .

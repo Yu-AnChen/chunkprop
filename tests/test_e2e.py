@@ -12,6 +12,7 @@ import pathlib
 
 import numpy as np
 import pandas as pd
+import skimage.measure
 import tifffile
 import pytest
 
@@ -100,11 +101,16 @@ def test_centroids_are_global(tmp_path):
         tmp_path,
         img_h=512,
         img_w=512,
-        tile_size=64,  # small tiles → many chunks
+        tile_size=64,
     )
     out = str(tmp_path / "output")
     chunkprop.ExtractSingleCells(
-        masks=[mask_path], image=img_path, channel_names=markers, output=out, n_jobs=2
+        masks=[mask_path],
+        image=img_path,
+        channel_names=markers,
+        output=out,
+        n_jobs=2,
+        chunk_size=64,  # auto size would be 4096 → a single chunk
     )
     df = pd.read_csv(list(pathlib.Path(out).glob("*.csv"))[0])
     df = df.set_index("CellID")
@@ -168,6 +174,169 @@ def test_intensity_values(tmp_path):
             assert abs(got - expected) < 1.0, (
                 f"Cell {cell_id} CH{ch}: expected {expected}, got {got}"
             )
+
+
+def test_multi_chunk_matches_whole_image(tmp_path):
+    """Chunked results must equal regionprops on the whole, unchunked image."""
+    mask_path, img_path, markers, _, n_cells = make_synthetic_data(
+        tmp_path, n_cells=200, n_channels=2, tile_size=64
+    )
+    mask = tifffile.imread(mask_path)
+    # One elongated cell spanning three 64-px chunks vertically.
+    mask[300:400, 495:505] = n_cells + 1
+    tifffile.imwrite(mask_path, mask, tile=(64, 64), compression="zlib")
+    # Non-uniform intensities so weighted centroids differ from plain ones.
+    img = np.random.default_rng(0).integers(1, 1000, (2, 512, 512), dtype=np.uint16)
+    tifffile.imwrite(img_path, img, tile=(64, 64), compression="zlib")
+
+    out = str(tmp_path / "output")
+    chunkprop.ExtractSingleCells(
+        masks=[mask_path],
+        image=img_path,
+        channel_names=markers,
+        output=out,
+        n_jobs=2,
+        chunk_size=64,
+        mask_props=["bbox"],
+        intensity_props=["centroid_weighted"],
+    )
+    df = pd.read_csv(list(pathlib.Path(out).glob("*.csv"))[0]).set_index("CellID")
+
+    props = ("label", "area", "bbox", "centroid", "intensity_mean", "centroid_weighted")
+    ref = pd.DataFrame(
+        skimage.measure.regionprops_table(mask, img[1], properties=props)
+    ).set_index("label")
+
+    assert len(df) == len(ref) == n_cells + 1
+    np.testing.assert_array_equal(df["Area"], ref["area"])
+    np.testing.assert_allclose(df["Y_centroid"], ref["centroid-0"], atol=0.01)
+    np.testing.assert_allclose(df["X_centroid"], ref["centroid-1"], atol=0.01)
+    np.testing.assert_allclose(df["CH1"], ref["intensity_mean"], atol=1e-3)
+    for i in range(4):
+        np.testing.assert_array_equal(df[f"bbox-{i}"], ref[f"bbox-{i}"])
+    for i in range(2):
+        np.testing.assert_allclose(
+            df[f"CH1_centroid_weighted-{i}"], ref[f"centroid_weighted-{i}"], atol=1e-3
+        )
+
+
+def test_extra_intensity_props(tmp_path):
+    """Requested skimage and custom intensity props all reach the output."""
+    mask_path, img_path, markers, _, n_cells = make_synthetic_data(
+        tmp_path, n_channels=2
+    )
+    out = str(tmp_path / "output")
+    chunkprop.ExtractSingleCells(
+        masks=[mask_path],
+        image=img_path,
+        channel_names=markers,
+        output=out,
+        n_jobs=2,
+        chunk_size=64,
+        intensity_props=["intensity_max", "gini_index", "intensity_sum"],
+    )
+    df = pd.read_csv(list(pathlib.Path(out).glob("*.csv"))[0]).set_index("CellID")
+
+    for ch in range(2):
+        expected = df.index * 100 + ch * 10  # constant intensity per cell
+        np.testing.assert_allclose(df[f"CH{ch}_intensity_max"], expected)
+        np.testing.assert_allclose(df[f"CH{ch}_intensity_sum"], expected * df["Area"])
+        np.testing.assert_allclose(df[f"CH{ch}_gini_index"], 0, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "dtype, offset",
+    [
+        (np.int32, 2_000_000_000),  # huge IDs: no label-sized arrays (~16 GB)
+        (np.uint32, 3_000_000_000),  # above int32 max: must not wrap
+    ],
+)
+def test_large_label_ids(tmp_path, dtype, offset):
+    mask_path, img_path, markers, _, n_cells = make_synthetic_data(tmp_path)
+    mask = tifffile.imread(mask_path).astype(dtype)
+    mask[mask > 0] += dtype(offset)
+    tifffile.imwrite(mask_path, mask, tile=(128, 128), compression="zlib")
+
+    out = tmp_path / "output"
+    chunkprop.ExtractSingleCells(
+        masks=[mask_path],
+        image=img_path,
+        channel_names=markers,
+        output=str(out),
+        n_jobs=2,
+        chunk_size=64,
+    )
+    df = pd.read_csv(next(out.glob("*.csv"))).set_index("CellID")
+
+    assert list(df.index) == list(range(offset + 1, offset + n_cells + 1))
+    np.testing.assert_allclose(df["CH0"], (df.index - offset) * 100)
+
+
+def test_oversized_cell_consistent_across_passes(tmp_path):
+    """
+    A cell longer than any chunk window is truncated, and several chunks hold
+    equal-area pieces. Morphology and intensity must pick the same piece.
+    """
+    mask_path, img_path, markers, _, _ = make_synthetic_data(tmp_path, n_channels=1)
+    mask = np.zeros((512, 512), dtype=np.int32)
+    mask[100:105, :] = 1  # 512 px long; chunk windows are at most 160 px
+    tifffile.imwrite(mask_path, mask, tile=(64, 64))
+    tifffile.imwrite(img_path, np.ones((1, 512, 512), np.uint16), tile=(64, 64))
+    pd.DataFrame({"marker_name": ["CH0"]}).to_csv(markers, index=False)
+
+    out = tmp_path / "output"
+    with pytest.warns(UserWarning, match="Capping overlap"):
+        chunkprop.ExtractSingleCells(
+            masks=[mask_path],
+            image=img_path,
+            channel_names=markers,
+            output=str(out),
+            n_jobs=4,
+            chunk_size=64,
+            intensity_props=["centroid_weighted"],
+        )
+    row = pd.read_csv(next(out.glob("*.csv"))).iloc[0]
+
+    # Uniform intensity: weighted centroid == centroid of the same piece.
+    assert row["X_centroid"] == pytest.approx(row["CH0_centroid_weighted-1"])
+
+
+def test_parquet_output(tmp_path):
+    mask_path, img_path, markers, _, n_cells = make_synthetic_data(tmp_path)
+    out = tmp_path / "output"
+    chunkprop.ExtractSingleCells(
+        masks=[mask_path],
+        image=img_path,
+        channel_names=markers,
+        output=str(out),
+        n_jobs=2,
+        output_format="parquet",
+    )
+    df = pd.read_parquet(next(out.glob("*.parquet")))
+    assert len(df) == n_cells
+    assert df.columns[0] == "CellID"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"mask_props": ["gini_index"]},  # custom intensity prop
+        {"mask_props": ["intensity_max"]},  # needs an intensity image
+        {"mask_props": ["coords"]},  # non-scalar
+        {"intensity_props": ["solidity"]},  # morphology, not intensity
+        {"intensity_props": ["no_such_prop"]},
+    ],
+)
+def test_invalid_props_rejected(tmp_path, kwargs):
+    mask_path, img_path, markers, _, _ = make_synthetic_data(tmp_path)
+    with pytest.raises(ValueError, match="Unsupported"):
+        chunkprop.Pipeline(
+            mask_paths=[mask_path],
+            img_path=img_path,
+            marker_csv_path=markers,
+            output_dir=str(tmp_path / "output"),
+            **kwargs,
+        )
 
 
 def test_chunk_size_snap():

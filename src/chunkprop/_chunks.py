@@ -60,12 +60,15 @@ def mask_to_zarr(mask_path: str, chunk_size: int, store_path: str) -> None:
         if not isinstance(src, zarr.Array):
             src = src[str(0)]  # OME-TIFF group hierarchy — take first array
         h, w = int(src.shape[-2]), int(src.shape[-1])
+        # Keep integer label dtypes as-is: casting uint32/int64 labels to
+        # int32 silently wraps IDs above 2**31.
+        dtype = src.dtype if np.issubdtype(src.dtype, np.integer) else np.int32
 
         dst = zarr.open_array(
             pathlib.Path(store_path),
             mode="w",
             shape=(h, w),
-            dtype=np.int32,
+            dtype=dtype,
             chunks=(chunk_size, chunk_size),
         )
 
@@ -89,6 +92,23 @@ def mask_to_zarr(mask_path: str, chunk_size: int, store_path: str) -> None:
                 ):
                     re = min(rs + chunk_size, h)
                     dst[rs:re, :] = src[rs:re, :]
+
+
+def regionprops_table(mask_chunk: np.ndarray, *args, **kwargs) -> dict:
+    """
+    ``skimage.measure.regionprops_table`` that stays fast for huge label IDs.
+
+    skimage allocates per label *value* (``ndi.find_objects``), so one cell
+    labelled 10**9 costs minutes. When a label exceeds the chunk's pixel count,
+    renumber the chunk to 1..n first and map ``label`` back afterwards.
+    """
+    if mask_chunk.size == 0 or mask_chunk.max() <= mask_chunk.size:
+        return skimage.measure.regionprops_table(mask_chunk, *args, **kwargs)
+    seq, _, inv = skimage.segmentation.relabel_sequential(mask_chunk)
+    table = skimage.measure.regionprops_table(seq, *args, **kwargs)
+    if "label" in table:
+        table["label"] = inv[table["label"]]
+    return table
 
 
 def iter_chunk_coords(
@@ -130,7 +150,7 @@ def _edge_distances(mask_chunk: np.ndarray) -> np.ndarray:
     if np.all(edge_only == 0):
         return np.array([0], dtype=np.int64)
 
-    t = skimage.measure.regionprops_table(edge_only, properties=("bbox",))
+    t = regionprops_table(edge_only, properties=("bbox",))
     min_row = t["bbox-0"]
     min_col = t["bbox-1"]
     max_row = t["bbox-2"]

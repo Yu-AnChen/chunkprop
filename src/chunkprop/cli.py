@@ -61,7 +61,10 @@ def main(argv=None) -> None:
         nargs="+",
         default=None,
         metavar="PROP",
-        help="Additional morphological properties (skimage regionprops names).",
+        help=(
+            "Additional morphological properties (scalar skimage regionprops "
+            "names that need no intensity image, e.g. perimeter, bbox)."
+        ),
     )
     parser.add_argument(
         "--intensity-props",
@@ -70,8 +73,9 @@ def main(argv=None) -> None:
         default=None,
         metavar="PROP",
         help=(
-            "Extra intensity properties beyond intensity_mean. "
-            "Available: gini_index, intensity_median, intensity_sum."
+            "Extra intensity properties beyond intensity_mean: gini_index, "
+            "intensity_median, intensity_sum, or skimage intensity props "
+            "(e.g. intensity_max, intensity_std)."
         ),
     )
 

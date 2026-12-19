@@ -120,23 +120,21 @@ EXTRA_PROPS: dict[str, callable] = {
 #                                 Validation                                   #
 # ---------------------------------------------------------------------------- #
 
-try:
-    _BUILTIN_PROPS: frozenset[str] = frozenset(_rp.PROP_VALS)
-except AttributeError:
-    # Fallback for unexpected skimage versions
-    _BUILTIN_PROPS = frozenset(
-        p for p in dir(_rp.RegionProperties) if not p.startswith("_")
-    )
+# Non-scalar props (images, coordinate lists, slices) can't go in a table.
+_SCALAR_BUILTINS = frozenset(_rp.PROP_VALS) - frozenset(_rp.OBJECT_COLUMNS)
+# skimage props that need an intensity image all carry one of these words.
+_INTENSITY_BUILTINS = frozenset(
+    p for p in _SCALAR_BUILTINS if "intensity" in p or "weighted" in p
+)
+
+MASK_PROPS_ALLOWED = _SCALAR_BUILTINS - _INTENSITY_BUILTINS
+INTENSITY_PROPS_ALLOWED = _INTENSITY_BUILTINS | frozenset(EXTRA_PROPS)
 
 
-def validate_props(props: list[str] | None) -> None:
-    """Raise ValueError if any prop name is not a known builtin or extra property."""
-    if props is None:
-        return
-    valid = _BUILTIN_PROPS | frozenset(EXTRA_PROPS)
-    for p in props:
-        if p not in valid:
-            raise ValueError(
-                f"Unknown property '{p}'. "
-                f"Extra properties available: {sorted(EXTRA_PROPS)}."
-            )
+def validate_props(props: list[str] | None, allowed: frozenset[str], kind: str) -> None:
+    """Raise ValueError if any prop name is not in ``allowed``."""
+    bad = sorted(set(props or ()) - allowed)
+    if bad:
+        raise ValueError(
+            f"Unsupported {kind} properties: {bad}. Allowed: {sorted(allowed)}."
+        )
