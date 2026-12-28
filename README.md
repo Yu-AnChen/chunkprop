@@ -138,6 +138,9 @@ chunkprop --mask ... --image ... --channel-names ... --output ... \
 
 ## Python API
 
+Workers are started with `spawn` on every platform, so in a script put the
+call under `if __name__ == "__main__":` (notebooks need nothing extra).
+
 ```python
 from chunkprop import Pipeline
 
