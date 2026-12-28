@@ -519,6 +519,68 @@ def test_large_label_ids(tmp_path, dtype, offset):
     np.testing.assert_allclose(df["CH0"], (df.index - offset) * 100)
 
 
+@pytest.mark.parametrize(
+    "tiled, props",
+    [
+        (True, None),  # sum-based mean
+        (True, ["intensity_max"]),  # grouped pixel values
+        (True, ["centroid_weighted", "gini_index"]),  # regionprops
+        (False, None),  # non-tiled image
+    ],
+)
+def test_empty_mask(tmp_path, tiled, props):
+    """
+    An empty mask writes an empty table with the columns a non-empty one has,
+    and the other masks in the run are still quantified.
+    """
+    mask_path, img_path, markers, _, n_cells = make_synthetic_data(
+        tmp_path, n_channels=2, tile_size=64
+    )
+    empty_path = str(tmp_path / "empty.ome.tif")
+    tifffile.imwrite(empty_path, np.zeros((512, 512), np.int32), tile=(64, 64))
+    if not tiled:
+        tifffile.imwrite(img_path, tifffile.imread(img_path))
+
+    out = tmp_path / "output"
+    chunkprop.ExtractSingleCells(
+        masks=[mask_path, empty_path],
+        image=img_path,
+        channel_names=markers,
+        output=str(out),
+        n_jobs=2,
+        chunk_size=128,
+        intensity_props=props,
+    )
+    cells = pd.read_csv(out / "image_mask.csv")
+    empty = pd.read_csv(out / "image_empty.csv")
+
+    assert len(cells) == n_cells
+    assert empty.empty
+    assert list(empty.columns) == list(cells.columns)
+
+
+def test_negative_labels_are_background(tmp_path):
+    """Labels below 0 are background, as in regionprops and mcquant."""
+    mask_path, img_path, markers, _, n_cells = make_synthetic_data(tmp_path)
+    mask = tifffile.imread(mask_path)
+    mask[mask == 0] = -1
+    tifffile.imwrite(mask_path, mask, tile=(128, 128), compression="zlib")
+
+    out = tmp_path / "output"
+    chunkprop.ExtractSingleCells(
+        masks=[mask_path],
+        image=img_path,
+        channel_names=markers,
+        output=str(out),
+        n_jobs=2,
+        chunk_size=64,
+    )
+    df = pd.read_csv(next(out.glob("*.csv")))
+
+    assert list(df["CellID"]) == list(range(1, n_cells + 1))
+    np.testing.assert_allclose(df["CH0"], df["CellID"] * 100)
+
+
 def test_mask_files_released_after_run(tmp_path):
     """
     A run leaves no mask TIFF open: the file can be replaced, and a second run

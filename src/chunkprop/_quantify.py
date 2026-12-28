@@ -379,6 +379,7 @@ def collect_morphology(futures: list) -> pd.DataFrame:
     """
     # Dict accumulator: label -> property dict (largest area seen wins)
     acc: dict[int, dict] = {}
+    keys: list[str] = []
 
     # Consume in submission order, not completion order: when no chunk holds a
     # whole cell (cell larger than the overlap cap), equal-area pieces tie, and
@@ -390,6 +391,7 @@ def collect_morphology(futures: list) -> pd.DataFrame:
             disable=not sys.stderr.isatty(),
         ):
             chunk_result = future.result()
+            keys = list(chunk_result)  # same in every chunk, even with no cells
             labels = chunk_result["label"]
             areas = chunk_result["area"]
             n = len(labels)
@@ -404,11 +406,8 @@ def collect_morphology(futures: list) -> pd.DataFrame:
                 if existing is None or area > existing["area"]:
                     acc[lbl] = {k: chunk_result[k][i] for k in chunk_result}
 
-    if not acc:
-        raise RuntimeError("No labelled cells found in mask.")
-
-    # Build DataFrame in one allocation from numpy arrays
-    keys = list(next(iter(acc.values())).keys())
+    # Build DataFrame in one allocation from numpy arrays; an empty mask gives
+    # an empty table with the usual columns.
     arrays = {k: np.array([acc[lbl][k] for lbl in sorted(acc)]) for k in keys}
 
     # Rename and reorder columns
@@ -651,6 +650,11 @@ def _consume(
         ):
             per_channel = future.result()
             for m, labels in enumerate(valid_labels):
+                # Create every column even if no chunk has cells (empty mask).
+                for ch, per_mask in zip(group, per_channel):
+                    for key in per_mask[m]:
+                        if key not in ("label", "area") and key not in accs[m][ch]:
+                            accs[m][ch][key] = np.full(len(labels), np.nan)
                 first = per_channel[0][m]
                 if len(first["label"]) == 0:
                     continue
@@ -666,15 +670,9 @@ def _consume(
                     continue
                 best[win] = areas[better]
                 for ch, per_mask in zip(group, per_channel):
-                    channel_accs = accs[m][ch]
                     for key, values in per_mask[m].items():
-                        if key in ("label", "area"):
-                            continue
-                        if key not in channel_accs:
-                            channel_accs[key] = np.full(
-                                len(labels), np.nan, dtype=np.float64
-                            )
-                        channel_accs[key][win] = values[better]
+                        if key not in ("label", "area"):
+                            accs[m][ch][key][win] = values[better]
 
 
 def _load_full_channel(

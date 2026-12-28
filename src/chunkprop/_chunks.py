@@ -63,7 +63,8 @@ def read_mask_chunk(
     """
     Read a mask window from either a converted zarr store (a directory) or a
     tiled mask TIFF read in place. Non-integer masks become int32, as in
-    mask_to_zarr.
+    mask_to_zarr. Negative labels become 0: like regionprops and mcquant,
+    every label <= 0 is background.
 
     The TIFF is opened per read and closed right after: a single-level mask
     opens in a few ms (~6 ms on a network share), which benchmarked the same
@@ -75,7 +76,11 @@ def read_mask_chunk(
     else:
         with tifffile.imread(mask_src, aszarr=True, level=0) as store:
             chunk = np.asarray(zarr.open(store, mode="r")[rrs:rre, ccs:cce])
-    return chunk if np.issubdtype(chunk.dtype, np.integer) else chunk.astype(np.int32)
+    if not np.issubdtype(chunk.dtype, np.integer):
+        chunk = chunk.astype(np.int32)
+    if chunk.dtype.kind == "i" and chunk.size and chunk.min() < 0:
+        chunk = np.maximum(chunk, 0)
+    return chunk
 
 
 def mask_to_zarr(mask_path: str, chunk_size: int, store_path: str) -> None:

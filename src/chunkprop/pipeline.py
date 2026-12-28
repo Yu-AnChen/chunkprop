@@ -224,12 +224,18 @@ class Pipeline:
         for mask_path, ts in zip(self.mask_paths, morph_tasks):
             morph_df = collect_morphology(morph_futs[start : start + len(ts)])
             start += len(ts)
-            log.info(
-                "%s: %d cells (max label: %d)",
-                os.path.basename(mask_path),
-                len(morph_df),
-                int(morph_df["CellID"].max()),
-            )
+            if morph_df.empty:
+                log.warning(
+                    "%s: no labelled cells; its table will be empty",
+                    os.path.basename(mask_path),
+                )
+            else:
+                log.info(
+                    "%s: %d cells (max label: %d)",
+                    os.path.basename(mask_path),
+                    len(morph_df),
+                    int(morph_df["CellID"].max()),
+                )
             morph_dfs.append(morph_df)
         valid_labels = [df["CellID"].to_numpy(dtype=np.int64) for df in morph_dfs]
 
